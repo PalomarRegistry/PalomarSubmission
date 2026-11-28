@@ -885,8 +885,8 @@ def workflow_output(**values: str) -> None:
             handle.write(f"{key}={value}\n")
 
 
-def clone_commit(url: str, commit: str, destination: Path) -> None:
-    destination.mkdir(parents=True)
+def public_git_environment() -> dict[str, str]:
+    """Git for public HTTPS reads before any sandbox exists, with no user configuration."""
     git_env = os.environ.copy()
     git_env.update(
         {
@@ -896,6 +896,12 @@ def clone_commit(url: str, commit: str, destination: Path) -> None:
             "GIT_LFS_SKIP_SMUDGE": "1",
         }
     )
+    return git_env
+
+
+def clone_commit(url: str, commit: str, destination: Path) -> None:
+    destination.mkdir(parents=True)
+    git_env = public_git_environment()
     git = [
         "git",
         "-c",
@@ -1625,6 +1631,12 @@ def prepare(args: argparse.Namespace) -> int:
         except Exception as error:  # independent preflight group
             add_issue("comparator-config", error)
 
+        if correction is None:
+            try:
+                require_tagged_pins(project, env=public_git_environment())
+            except Exception as error:  # independent preflight group
+                add_issue("dependency-provenance", error)
+
         if preflight_issues:
             report["stage"] = "preflight"
             for issue_stage, issue in preflight_issues:
@@ -2064,6 +2076,7 @@ def allowed_roots() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
             )
             or len(set(accepted_revisions)) != len(accepted_revisions)
             or type(include_semver_release_tags) is not bool
+            or type(root.get("tagged_pins_only", False)) is not bool
             or trust_level not in {"high", "qualified"}
             or root.get("include_pinned_manifest_closure") is not True
             or not isinstance(repository_aliases, list)
@@ -2096,6 +2109,76 @@ def git_environment(source: Path, base_env: dict[str, str]) -> dict[str, str]:
     }
 
 
+# A root with `tagged_pins_only` (Tau Ceti) may be pinned only at a commit that one of its
+# own toolchain tags (`v4.36.0`, `v4.37.0-rc1`, `v4.35.0+patch1`) or nightly snapshot tags
+# (`main-2026-11-28`) names: the commits its trusted Lake cache channel has exact maps for,
+# and the ones a submitter can find. The tags only select commits; trust in the cached
+# bytes comes from the channel (docs/tauceti-cache-trust.md), and a pin whose map is
+# missing still builds from verified source.
+TAGGED_PIN_RE = re.compile(
+    r"^(?:v[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?(?:\+[A-Za-z0-9.]+)?"
+    r"|main-[0-9]{4}-[0-9]{2}-[0-9]{2})$"
+)
+
+
+def pin_tags(repository: str, revision: str, *, env: dict[str, str]) -> list[str]:
+    """The canonical repository's toolchain and snapshot tags that name `revision`."""
+    # The remote is always this fixed HTTPS URL; callers' environments carry no URL rewrites.
+    git = ["git", "-c", "core.hooksPath=/dev/null"]
+    return [
+        tag
+        for tag in revision_release_tags(
+            git, revision, env=env, remote=f"https://github.com/{repository}"
+        )
+        if TAGGED_PIN_RE.fullmatch(tag)
+    ]
+
+
+def untagged_pin(repository: str, revision: str) -> VerificationError:
+    command = f"git ls-remote --tags https://github.com/{repository} 'main-*'"
+    return VerificationError(
+        f"lake-manifest.json pins {repository} at {revision}, which none of its toolchain "
+        "tags (such as v4.36.0) or nightly snapshot tags (main-YYYY-MM-DD) names",
+        code="dependency.untagged_pin",
+        path="lake-manifest.json",
+        next_action=(
+            f"Pin {repository} at a tagged commit: a toolchain tag such as v4.36.0, or a "
+            f"nightly snapshot tag, of which the newest is the last line of `{command}`. "
+            "Update the dependency's rev, run `lake update` for it, rebuild, commit, and "
+            "make a new submission."
+        ),
+    )
+
+
+def require_tagged_pins(project: Path, *, env: dict[str, str]) -> None:
+    """Fail before any build when a `tagged_pins_only` root is pinned at an untagged commit.
+
+    Registry corrections never call this: registered entries keep the pins they were
+    verified with. A malformed manifest is left for the dependency stages to report.
+    """
+    try:
+        packages = manifest_packages(project)
+    except (VerificationError, ValueError, OSError):
+        return
+    roots, aliases = allowed_roots()
+    for root in roots:
+        if not root.get("tagged_pins_only"):
+            continue
+        repository = str(root["repository"])
+        for package in packages:
+            if canonical_repository(str(package["repository"]), aliases).lower() != repository.lower():
+                continue
+            revision = package["revision"]
+            if revision in root.get("accepted_revisions", []):
+                continue
+            try:
+                tags = pin_tags(repository, revision, env=env)
+            except (VerificationError, subprocess.TimeoutExpired):
+                return  # GitHub did not answer; the dependency stage asks again.
+            if not tags:
+                raise untagged_pin(repository, revision)
+
+
 def verify_official_revision(
     package_dir: Path,
     *,
@@ -2105,10 +2188,16 @@ def verify_official_revision(
     accepted_revisions: list[str] | None = None,
     git_env: dict[str, str],
     include_semver_release_tags: bool = False,
+    tagged_pins_only: bool = False,
 ) -> None:
     """Require a package commit to occur in the canonical repository's official history."""
     if revision in (accepted_revisions or []):
         return
+    if tagged_pins_only:
+        # The tags replace ancestry: a toolchain tag may name a commit off the branch.
+        if pin_tags(repository, revision, env=git_env):
+            return
+        raise untagged_pin(repository, revision)
     fetched_ref = "refs/remotes/palomar-official/head"
     git = [
         "git",
@@ -2203,6 +2292,7 @@ def package_allowlist(
                 include_semver_release_tags=bool(
                     root.get("include_semver_release_tags", False)
                 ),
+                tagged_pins_only=bool(root.get("tagged_pins_only", False)),
             )
             nested = manifest_packages(package_dir)
             closure = {root_package["name"]}
@@ -2491,7 +2581,7 @@ def nested_package_links(
 # that directory offline, and every module Lake cannot restore is built from verified source.
 
 TRUSTED_LAKE_CACHE_KEYS = frozenset(
-    {"artifact_endpoint", "revision_endpoint", "repository", "window"}
+    {"artifact_endpoint", "revision_endpoint", "repository"}
 )
 TRUSTED_LAKE_CACHE_ENDPOINT_RE = re.compile(
     r"^https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[A-Za-z0-9_-]+)+$"
@@ -2499,7 +2589,6 @@ TRUSTED_LAKE_CACHE_ENDPOINT_RE = re.compile(
 LAKE_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 LAKE_ARTIFACT_NAME_RE = re.compile(r"^(?P<hash>[0-9a-f]{16})\.(?P<ext>[a-z]{1,16})$")
 LAKE_TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:[A-Za-z0-9._-]+$")
-MAX_TRUSTED_LAKE_CACHE_WINDOW = 4096
 MAX_TRUSTED_LAKE_CACHE_MAP_BYTES = 64 * 1024**2
 MAX_TRUSTED_LAKE_CACHE_ENTRIES = 250_000
 MAX_TRUSTED_LAKE_CACHE_FILE_BYTES = 256 * 1024**2
@@ -2528,15 +2617,12 @@ def strip_trusted_lake_cache_environment(environment: dict[str, str]) -> dict[st
 def valid_trusted_lake_cache_config(value: object, repository: str) -> bool:
     if not isinstance(value, dict) or set(value) != TRUSTED_LAKE_CACHE_KEYS:
         return False
-    window = value["window"]
     return (
         all(
             isinstance(value[key], str) and TRUSTED_LAKE_CACHE_ENDPOINT_RE.fullmatch(value[key])
             for key in ("artifact_endpoint", "revision_endpoint")
         )
         and value["repository"] == repository
-        and type(window) is int
-        and 0 <= window <= MAX_TRUSTED_LAKE_CACHE_WINDOW
     )
 
 
@@ -2549,154 +2635,10 @@ def lake_toolchain_scope(toolchain: str) -> str:
 
 @dataclass(frozen=True)
 class TrustedLakeCacheMap:
-    """The validated, merged input-to-archive mappings Palomar will offer Lake."""
+    """The validated input-to-archive mappings Palomar will offer Lake."""
 
     schema: str
-    revisions: tuple[str, ...]
     entries: dict[str, str]
-
-
-class _CommitReader:
-    """Read commit parents from the local object store; shallow grafts do not apply."""
-
-    def __init__(self, package_dir: Path, environment: dict[str, str]) -> None:
-        env = environment.copy()
-        # Commits outside the fetched history end the walk; never fetch them lazily.
-        env["GIT_NO_LAZY_FETCH"] = "1"
-        self._process = subprocess.Popen(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                *GIT_NO_AUTO_MAINTENANCE,
-                "-C",
-                str(package_dir),
-                "cat-file",
-                "--batch",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-
-    def first_parent(self, commit: str) -> str | None:
-        assert self._process.stdin is not None and self._process.stdout is not None
-        self._process.stdin.write(f"{commit}\n".encode())
-        self._process.stdin.flush()
-        header = self._process.stdout.readline().decode(errors="replace").split()
-        if len(header) != 3 or header[1] != "commit" or not header[2].isdigit():
-            return None
-        body = self._process.stdout.read(int(header[2]) + 1)
-        for line in body.decode(errors="replace").splitlines():
-            if not line:
-                break
-            if line.startswith("parent "):
-                parent = line.removeprefix("parent ").strip()
-                return parent if submission_contract.SHA_RE.fullmatch(parent) else None
-        return None
-
-    def close(self) -> None:
-        if self._process.stdin is not None:
-            self._process.stdin.close()
-        if self._process.stdout is not None:
-            self._process.stdout.close()
-        try:
-            self._process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait()
-
-
-def trusted_lake_cache_history_url(repository: str) -> str:
-    return f"https://github.com/{repository}"
-
-
-def trusted_lake_cache_revisions(
-    package_dir: Path,
-    revision: str,
-    *,
-    repository: str,
-    window: int,
-    environment: dict[str, str],
-    work: Path,
-) -> list[str]:
-    """Canonical-branch revisions near `revision`, nearest first.
-
-    The pinned checkout is shallow, so its ancestors come from a separate commit-only
-    fetch of the canonical repository into the disposable work directory. Descendants
-    come from the canonical branch head that `verify_official_revision` fetched. Either
-    list may be empty; a map is useful wherever it lies, because Lake keys outputs by
-    input hash.
-    """
-    history = work / "history.git"
-    run(["git", "init", "--bare", "--quiet", str(history)], env=environment)
-    fetched = run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            *GIT_NO_AUTO_MAINTENANCE,
-            "-C",
-            str(history),
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--filter=tree:0",
-            f"--depth={window + 1}",
-            trusted_lake_cache_history_url(repository),
-            revision,
-        ],
-        env=environment,
-        timeout=600,
-        check=False,
-    )
-    ancestors = [revision]
-    if fetched.returncode == 0:
-        reader = _CommitReader(history, environment)
-        try:
-            current: str | None = revision
-            while current is not None and len(ancestors) <= window:
-                current = reader.first_parent(current)
-                if current is not None:
-                    ancestors.append(current)
-        finally:
-            reader.close()
-    shutil.rmtree(history)
-    descendants: list[str] = []
-    head = run(
-        [
-            "git",
-            "-C",
-            str(package_dir),
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "refs/remotes/palomar-official/head^{commit}",
-        ],
-        env=environment,
-        check=False,
-    ).stdout.strip()
-    if submission_contract.SHA_RE.fullmatch(head):
-        reader = _CommitReader(package_dir, environment)
-        try:
-            chain: list[str] = []
-            current = head
-            # Bounded by the branch's own length; the walk stops at the pin.
-            while current is not None and current != revision and len(chain) < 1_000_000:
-                chain.append(current)
-                current = reader.first_parent(current)
-            if current == revision:
-                descendants = list(reversed(chain))[:window]
-        finally:
-            reader.close()
-    # By distance from the pin, the ancestor first on a tie.
-    ordered: list[str] = []
-    for distance in range(window + 1):
-        for candidates, index in ((ancestors, distance), (descendants, distance - 1)):
-            if 0 <= index < len(candidates) and candidates[index] not in ordered:
-                ordered.append(candidates[index])
-    return ordered
 
 
 def _trusted_lake_cache_tools() -> tuple[Path, Path]:
@@ -2826,50 +2768,33 @@ def fetch_trusted_lake_cache_map(
     config: dict[str, Any],
     *,
     toolchain: str,
-    revisions: list[str],
+    revision: str,
     work: Path,
     environment: dict[str, str],
     executable_paths: list[Path],
     tools: dict[Path, str],
 ) -> TrustedLakeCacheMap | None:
-    """Merge the trusted maps nearest the pin: one ancestor and one descendant at most."""
+    """The trusted map published for exactly this revision, or None."""
+    if not submission_contract.SHA_RE.fullmatch(revision):
+        return None
     scope = lake_toolchain_scope(toolchain)
     maps_dir = work / "maps"
     maps_dir.mkdir()
-    base = f"{config['revision_endpoint']}/{config['repository']}/tc/{scope}"
+    name = f"{revision}.jsonl"
     _trusted_lake_cache_curl(
-        [(f"{base}/{revision}.jsonl", maps_dir / f"{revision}.jsonl") for revision in revisions],
+        [(f"{config['revision_endpoint']}/{config['repository']}/tc/{scope}/{name}", maps_dir / name)],
         work=work,
         destination=maps_dir,
         environment=environment,
         executable_paths=executable_paths,
         tools=tools,
     )
-    present = _downloaded_regular_files(maps_dir, {f"{revision}.jsonl" for revision in revisions})
-    selected: list[tuple[str, str, dict[str, str]]] = []
-    for revision in revisions:
-        if f"{revision}.jsonl" not in present:
-            continue
-        parsed = parse_trusted_lake_cache_map((maps_dir / f"{revision}.jsonl").read_bytes())
-        if parsed is None:
-            continue
-        if selected and parsed[0] != selected[0][1]:
-            continue
-        selected.append((revision, parsed[0], parsed[1]))
-        if len(selected) == 2:
-            break
+    present = _downloaded_regular_files(maps_dir, {name})
+    parsed = parse_trusted_lake_cache_map((maps_dir / name).read_bytes()) if present else None
     shutil.rmtree(maps_dir)
-    if not selected:
+    if parsed is None:
         return None
-    entries: dict[str, str] = {}
-    for _revision, _schema, mapping in selected:
-        for input_hash, name in mapping.items():
-            entries.setdefault(input_hash, name)
-    if len(entries) > MAX_TRUSTED_LAKE_CACHE_ENTRIES:
-        return None
-    return TrustedLakeCacheMap(
-        selected[0][1], tuple(revision for revision, _schema, _mapping in selected), entries
-    )
+    return TrustedLakeCacheMap(parsed[0], parsed[1])
 
 
 def _download_trusted_lake_cache_artifacts(
@@ -2939,7 +2864,6 @@ def restore_trusted_lake_cache(
     *,
     root_dir: Path,
     revision: str,
-    git_env: dict[str, str],
     build_env: dict[str, str],
     targets: list[str],
     work: Path,
@@ -2951,12 +2875,12 @@ def restore_trusted_lake_cache(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Stage what the trusted channel holds; return the evidence and the build environment.
 
-    Network access is confined to the verifier's curl, which fetches the nearest trusted
-    maps and their archives into a disposable directory. Lake runs offline: `lake cache add`
-    records the merged map there, and the caller's ordinary build restores what matches and
-    compiles everything else from source. A small import closure skips the cache, because
-    compiling it is faster than the download. Misses, unavailable services and unusual map
-    shapes therefore only cost build time.
+    Network access is confined to the verifier's curl, which fetches the trusted map
+    published for exactly the pinned revision, and its archives, into a disposable
+    directory. Lake runs offline: `lake cache add` records the map there, and the caller's
+    ordinary build restores what matches and compiles everything else from source. A small
+    import closure skips the cache, because compiling it is faster than the download. Misses,
+    unavailable services and unusual map shapes therefore only cost build time.
     """
     started = time.monotonic()
     config = root["trusted_lake_cache"]
@@ -2965,7 +2889,7 @@ def restore_trusted_lake_cache(
         "revision_endpoint": config["revision_endpoint"],
         "artifact_endpoint": config["artifact_endpoint"],
         "closure_estimate": trusted_root_closure_size(root_dir, targets),
-        "map_revisions": [],
+        "map_revision": None,
         "map_entries": 0,
         "archives": 0,
         "bytes": 0,
@@ -2983,18 +2907,10 @@ def restore_trusted_lake_cache(
         lake_toolchain_scope(toolchain)
     except (OSError, UnicodeDecodeError, VerificationError):
         return finish("unsupported-toolchain", build_env)
-    revisions = trusted_lake_cache_revisions(
-        root_dir,
-        revision,
-        repository=config["repository"],
-        window=int(config["window"]),
-        environment=git_env,
-        work=work,
-    )
     cache_map = fetch_trusted_lake_cache_map(
         config,
         toolchain=toolchain,
-        revisions=revisions,
+        revision=revision,
         work=work,
         environment=build_env,
         executable_paths=executable_paths,
@@ -3002,7 +2918,7 @@ def restore_trusted_lake_cache(
     )
     if cache_map is None:
         return finish("no-map", build_env)
-    evidence["map_revisions"] = list(cache_map.revisions)
+    evidence["map_revision"] = revision
     evidence["map_entries"] = len(cache_map.entries)
 
     cache_dir = work / "lake-cache"
@@ -3199,7 +3115,6 @@ def build_allowlisted_roots(
                     root,
                     root_dir=root_dir,
                     revision=root_package["revision"],
-                    git_env=git_environment(source, base_env),
                     build_env=build_env,
                     targets=targets or [],
                     work=work,

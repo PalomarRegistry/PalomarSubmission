@@ -1,5 +1,4 @@
 import json
-import os
 import re
 import subprocess
 import sys
@@ -17,11 +16,9 @@ CONFIG = {
     "repository": "example/trusted",
     "revision_endpoint": "https://cache.example.test/trusted/revisions",
     "artifact_endpoint": "https://cache.example.test/trusted/artifacts",
-    "window": 4,
 }
 TOOLCHAIN = "leanprover/lean4:v4.36.0"
 PIN = "1" * 40
-NEARBY = "b" * 40
 INPUT_HASH = "0123456789abcdef"
 ARCHIVE = "fedcba9876543210.ltar"
 
@@ -39,8 +36,9 @@ class TrustedLakeCacheConfigTests(unittest.TestCase):
         roots, _aliases = verifier.allowed_roots()
         tauceti = next(root for root in roots if root["repository"] == "TauCetiProject/TauCeti")
         config = tauceti["trusted_lake_cache"]
-        self.assertEqual(config["revision_endpoint"], "https://cache.taucetiproject.org/trusted/revisions")
-        self.assertEqual(config["artifact_endpoint"], "https://cache.taucetiproject.org/trusted/artifacts")
+        self.assertEqual(config["revision_endpoint"], "https://trusted-cache.taucetiproject.org/revisions")
+        self.assertEqual(config["artifact_endpoint"], "https://trusted-cache.taucetiproject.org/artifacts")
+        self.assertIs(tauceti["tagged_pins_only"], True)
         for root in roots:
             if root is not tauceti:
                 self.assertNotIn("trusted_lake_cache", root)
@@ -52,9 +50,7 @@ class TrustedLakeCacheConfigTests(unittest.TestCase):
             {"artifact_endpoint": "http://cache.example.test/trusted/artifacts"},
             {"revision_endpoint": "https://cache.example.test/trusted/revisions/"},
             {"revision_endpoint": "https://cache.example.test/../revisions"},
-            {"window": -1},
-            {"window": verifier.MAX_TRUSTED_LAKE_CACHE_WINDOW + 1},
-            {"window": True},
+            {"window": 4},
             {"extra": 1},
         ):
             with self.subTest(change=change):
@@ -103,44 +99,6 @@ class TrustedLakeCacheConfigTests(unittest.TestCase):
         self.assertEqual(verifier.strip_trusted_lake_cache_environment(environment), {"PATH": "/usr/bin"})
 
 
-class TrustedLakeCacheRevisionTests(unittest.TestCase):
-    def test_shallow_pin_still_yields_ancestors_and_descendants_nearest_first(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            upstream = root / "upstream"
-            upstream.mkdir()
-            git(upstream, "init", "-q", "-b", "main")
-            git(upstream, "config", "uploadpack.allowFilter", "true")
-            commits = []
-            for index in range(8):
-                (upstream / "file").write_text(str(index))
-                git(upstream, "add", "file")
-                git(upstream, "commit", "-q", "-m", f"c{index}")
-                commits.append(git(upstream, "rev-parse", "HEAD"))
-            pin = commits[4]
-            package = root / "package"
-            package.mkdir()
-            git(package, "init", "-q")
-            git(package, "fetch", "-q", "--depth=1", f"file://{upstream}", pin)
-            git(package, "fetch", "-q", f"file://{upstream}",
-                "+refs/heads/main:refs/remotes/palomar-official/head")
-            self.assertIn(pin, (package / ".git" / "shallow").read_text())
-            work = root / "work"
-            work.mkdir()
-            with mock.patch(
-                "scripts.verify_submission.trusted_lake_cache_history_url",
-                return_value=f"file://{upstream}",
-            ):
-                revisions = verifier.trusted_lake_cache_revisions(
-                    package, pin, repository="example/trusted", window=2,
-                    environment={"PATH": os.environ["PATH"]}, work=work,
-                )
-            self.assertEqual(list(work.iterdir()), [])
-            self.assertEqual(
-                revisions, [commits[4], commits[3], commits[5], commits[2], commits[6]]
-            )
-
-
 class TrustedLakeCacheRestoreTests(unittest.TestCase):
     def fixture(self, directory: Path) -> tuple[Path, Path]:
         source = directory / "checkout"
@@ -170,8 +128,6 @@ class TrustedLakeCacheRestoreTests(unittest.TestCase):
         with (
             mock.patch("scripts.verify_submission.allowed_roots",
                        return_value=([root], {"example/trusted": root})),
-            mock.patch("scripts.verify_submission.trusted_lake_cache_revisions",
-                       return_value=[PIN, NEARBY]),
             mock.patch("scripts.verify_submission._trusted_lake_cache_tools",
                        return_value=(tool, tool)),
             mock.patch("scripts.verify_submission.sandboxed_run", side_effect=side_effect),
@@ -206,7 +162,7 @@ class TrustedLakeCacheRestoreTests(unittest.TestCase):
 
     def test_trusted_channel_is_fetched_by_curl_and_read_by_offline_lake(self):
         map_url = (f"{CONFIG['revision_endpoint']}/example/trusted/tc/"
-                   f"leanprover--lean4---v4.36.0/{NEARBY}.jsonl")
+                   f"leanprover--lean4---v4.36.0/{PIN}.jsonl")
         maps = {map_url: "\n".join([json.dumps("2026-03-17"),
                                      json.dumps([INPUT_HASH, ARCHIVE]),
                                      json.dumps(["1111111111111111", "2222222222222222.ltar"])])
@@ -251,7 +207,7 @@ class TrustedLakeCacheRestoreTests(unittest.TestCase):
             record = evidence["example/trusted"]
             self.assertEqual(record["outcome"], "staged")
             self.assertEqual(record["closure_estimate"], 1)
-            self.assertEqual(record["map_revisions"], [NEARBY])
+            self.assertEqual(record["map_revision"], PIN)
             self.assertEqual(record["map_entries"], 2)
             self.assertEqual((record["archives"], record["bytes"]), (1, 7))
             self.assertEqual(

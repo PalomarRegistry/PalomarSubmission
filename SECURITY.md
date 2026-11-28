@@ -423,8 +423,8 @@ by Palomar. This is an explicit trust decision, not a property established by
 the sandbox. The verified implementation details and residual operational
 questions are recorded in
 [`docs/mathlib-cache-trust.md`](docs/mathlib-cache-trust.md). The same decision
-covers Tau Ceti's trusted cache channel, which only a clean, cache-free build of
-Tau Ceti's `main` publishes; its producers, storage and the way Palomar reads it
+covers Tau Ceti's trusted cache channel, which only clean, cache-free builds of
+Tau Ceti's `main` and toolchain tags publish; its producers, storage and the way Palomar reads it
 are recorded in [`docs/tauceti-cache-trust.md`](docs/tauceti-cache-trust.md).
 
 The submission server at <https://submit.palomar-registry.org> belongs in that
