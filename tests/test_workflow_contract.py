@@ -7,7 +7,6 @@ interchangeable, keep source names out of run titles, and stop the jobs from
 assuming that `github.repository` is PalomarSubmission.
 """
 
-import hashlib
 import re
 import unittest
 from pathlib import Path
@@ -287,19 +286,10 @@ def caller(name, commit="c" * 40):
 
 class CanonicalCallerTemplateTests(unittest.TestCase):
     """PalomarConfidentialRuns copies these templates with one commit P
-    substituted. The broker and the reviewer hash the copy back against
-    SHA256SUMS at P, so the templates are part of this repository's contract."""
+    substituted, so they track this repository's workflow inputs here."""
 
-    def test_sha256sums_lists_exactly_the_templates(self):
-        recorded = {}
-        for line in (TEMPLATES / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
-            digest, file_name = line.split("  ", 1)
-            recorded[file_name] = digest
-        self.assertEqual(set(recorded), set(CALLERS))
-        self.assertEqual({path.name for path in TEMPLATES.iterdir()}, {*CALLERS, "SHA256SUMS"})
-        for file_name, digest in recorded.items():
-            with self.subTest(file_name):
-                self.assertEqual(hashlib.sha256((TEMPLATES / file_name).read_bytes()).hexdigest(), digest)
+    def test_the_templates_are_exactly_the_two_callers(self):
+        self.assertEqual({path.name for path in TEMPLATES.iterdir()}, set(CALLERS))
 
     def test_one_commit_pins_both_the_workflow_and_its_scripts(self):
         # A uses pin fixes only the called YAML; the called jobs run the

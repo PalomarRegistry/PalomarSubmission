@@ -11,7 +11,9 @@ upload while a tombstone exists.
 
 Only HTTP 404 from the tombstone URL means "not withdrawn". Any other answer,
 including an expired URL or a network failure, stops the run. The URLs are
-credentials for one object each, so no message here ever repeats them.
+credentials for one object each, so no message here repeats them. They do
+appear in the run's inputs and step environments, which only the private
+runs repository's members (Technical Maintainers) can read.
 """
 
 from __future__ import annotations
@@ -39,8 +41,9 @@ if __package__ in {None, ""}:
 
 from scripts.verification_errors import VerificationError  # noqa: E402
 
-# The verifier's own source cap applies to the compressed download and to the
-# unpacked tree alike.
+# The submission server stores at most 16 MiB; 64 MiB leaves room. The
+# verifier's own 500 MiB source cap applies to the unpacked tree.
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_SOURCE_BYTES = 500 * 1024 * 1024
 MAX_URL_LENGTH = 4096
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -148,8 +151,8 @@ def download(
         with _open(url, 120) as response, destination.open("wb") as handle:
             while chunk := response.read(1024 * 1024):
                 total += len(chunk)
-                if total > MAX_SOURCE_BYTES:
-                    raise VerificationError("Confidential source tarball exceeds the 500 MiB cap")
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise VerificationError("Confidential source tarball exceeds the 64 MiB cap")
                 digest.update(chunk)
                 handle.write(chunk)
         if digest.hexdigest() != expected_sha256:

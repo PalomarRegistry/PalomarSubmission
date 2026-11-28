@@ -49,7 +49,7 @@ on:
         required: false
         type: string
       source_url:
-        description: One-hour presigned URL of the source tarball from the submission server
+        description: 24-hour presigned URL of the source tarball from the submission server
         required: true
         type: string
       source_sha256:

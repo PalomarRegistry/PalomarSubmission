@@ -151,6 +151,18 @@ class DownloadTests(unittest.TestCase):
                     confidential_source.download(SOURCE_URL, "0" * 64, target)
             self.assertFalse(target.exists())
 
+    def test_an_oversized_download_is_refused_and_nothing_is_kept(self):
+        data = b"tarball bytes"
+        with tempfile.TemporaryDirectory() as raw:
+            target = Path(raw) / "source.tar.gz"
+            with (
+                mock.patch.object(confidential_source, "MAX_DOWNLOAD_BYTES", 4),
+                mock.patch.object(confidential_source, "_open", opener(data)),
+            ):
+                with self.assertRaisesRegex(VerificationError, "cap"):
+                    confidential_source.download(SOURCE_URL, hashlib.sha256(data).hexdigest(), target)
+            self.assertFalse(target.exists())
+
     def test_transient_failures_retry_and_refusals_never_name_the_url(self):
         data = b"tarball bytes"
         digest = hashlib.sha256(data).hexdigest()
