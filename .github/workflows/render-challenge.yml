@@ -154,12 +154,12 @@ jobs:
           repository: PalomarRegistry/PalomarSubmission
           ref: ${{ inputs.pipeline_commit || github.workflow_sha }}
           persist-credentials: false
-      - name: Refuse the AWS profile for confidential runs
+      - name: Refuse an unsupported execution profile
         # The pilot runs confidential submissions on Namespace only; the AWS
         # profile's 24-hour jobs would also outlive the tombstone URL.
         if: inputs.source_url && inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1'
         run: |
-          echo "::error::Confidential runs may not use palomar-aws-r7i-16xlarge-v1"
+          echo "::error::This run may not use palomar-aws-r7i-16xlarge-v1"
           exit 1
       - id: resolve
         env:
@@ -211,7 +211,7 @@ jobs:
           path: pipeline
           persist-credentials: false
 
-      - name: Check confidential withdrawal tombstone
+      - name: Check the run is still wanted
         id: withdrawal
         if: inputs.source_url
         env:
@@ -299,7 +299,7 @@ jobs:
             --run-repository "$RUN_REPOSITORY" \
             --workflow-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-      - name: Check confidential withdrawal tombstone before render upload
+      - name: Check the run is still wanted before render upload
         id: tombstone1
         if: always() && inputs.source_url
         env:

@@ -119,12 +119,12 @@ jobs:
           repository: PalomarRegistry/PalomarSubmission
           ref: ${{ inputs.pipeline_commit || github.workflow_sha }}
           persist-credentials: false
-      - name: Refuse the AWS profile for confidential runs
+      - name: Refuse an unsupported execution profile
         # The pilot runs confidential submissions on Namespace only; the AWS
         # profile's 24-hour jobs would also outlive the tombstone URL.
         if: inputs.source_url && inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1'
         run: |
-          echo "::error::Confidential runs may not use palomar-aws-r7i-16xlarge-v1"
+          echo "::error::This run may not use palomar-aws-r7i-16xlarge-v1"
           exit 1
       - name: Resolve approved execution profile
         id: resolve
@@ -169,7 +169,7 @@ jobs:
           path: pipeline
           persist-credentials: false
 
-      - name: Check confidential withdrawal tombstone
+      - name: Check the run is still wanted
         id: withdrawal
         if: inputs.source_url
         env:
@@ -294,7 +294,7 @@ jobs:
           PALOMAR_PIPELINE_COMMIT: ${{ inputs.pipeline_commit || github.workflow_sha }}
         run: python3 pipeline/scripts/workflow_report.py finalize --report "$RUNNER_TEMP/mechanical-report.json"
 
-      - name: Check confidential withdrawal tombstone before report upload
+      - name: Check the run is still wanted before report upload
         id: tombstone1
         if: always() && inputs.source_url
         env:
@@ -316,7 +316,7 @@ jobs:
         if: always() && steps.upload1.outcome == 'failure'
         run: sleep 5
 
-      - name: Check confidential withdrawal tombstone before report upload
+      - name: Check the run is still wanted before report upload
         id: tombstone2
         if: always() && inputs.source_url && steps.upload1.outcome == 'failure'
         env:
@@ -339,7 +339,7 @@ jobs:
         if: always() && steps.upload1.outcome == 'failure' && steps.upload2.outcome == 'failure'
         run: sleep 20
 
-      - name: Check confidential withdrawal tombstone before report upload
+      - name: Check the run is still wanted before report upload
         id: tombstone3
         if: always() && inputs.source_url && steps.upload1.outcome == 'failure' && steps.upload2.outcome == 'failure'
         env:
