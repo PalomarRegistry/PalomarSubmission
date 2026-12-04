@@ -296,12 +296,15 @@ formalization.yaml
 LICENSE                   # repository root, and only there
 ```
 
-The Challenge module's top-level directory (or file, for a single-component
-module name) must not share its name with a top-level entry of any dependency:
-Lean resolves a module's source by that first component and Lake lists
-dependencies first, so Verso would look for the Challenge inside the
-dependency. Verification refuses such a layout with
-`challenge.module_root_shadowed` before any review is spent on it.
+The top-level directory (or file, for a single-component module name) of the
+Challenge module, and likewise of the Solution module, must not share its name
+with a top-level entry of any dependency: Lean resolves a module's source by
+that first component and Lake lists dependencies first, so the source would be
+looked for inside the dependency. Verification refuses such a layout with
+`challenge.module_root_shadowed` or `solution.module_root_shadowed`, and refuses
+any Challenge or Solution source that resolves under a `.lake` directory with
+`challenge.module_under_lake` or `solution.module_under_lake`, before any
+review is spent on it.
 
 Only `formalization.yaml` is required under that exact name. The Challenge and
 Solution paths follow from `challenge_module` and `solution_module` in the
