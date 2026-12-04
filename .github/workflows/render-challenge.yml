@@ -241,6 +241,7 @@ jobs:
           SOURCE_URL: ${{ inputs.source_url }}
           SOURCE_SHA256: ${{ inputs.source_sha256 }}
           TOMBSTONE_URL: ${{ inputs.tombstone_url }}
+          RENDERER_COMMIT: ${{ inputs.pipeline_commit || github.workflow_sha }}
         run: |
           python -m scripts.render_challenge prepare \
             --repository "$SOURCE_REPOSITORY" \
@@ -255,6 +256,8 @@ jobs:
             --source-url "$SOURCE_URL" \
             --source-sha256 "$SOURCE_SHA256" \
             --tombstone-url "$TOMBSTONE_URL" \
+            --renderer-commit "$RENDERER_COMMIT" \
+            --workflow-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --work-dir "$RUNNER_TEMP/palomar-render" \
             --output "$RUNNER_TEMP/palomar-render/report.json"
 

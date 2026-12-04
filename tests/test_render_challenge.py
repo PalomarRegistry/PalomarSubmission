@@ -3461,3 +3461,213 @@ class RenderSurfaceAppearanceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SubmitterRenderFailureTests(unittest.TestCase):
+    """Deterministic render failures the submitted source causes settle as the submitter's."""
+
+    RENDERER = "a" * 40
+    WORKFLOW = "https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/1"
+
+    def prepare_args(self, root: Path, **extra) -> argparse.Namespace:
+        values = dict(
+            repository="example/project", commit="1" * 40, challenge_sha256="2" * 64,
+            project_path="", challenge_path="Challenge.lean",
+            solution_path=".lake/packages/MeanResidue/Solution.lean",
+            comparator_config_path="comparator.json", lakefile_path="lakefile.toml",
+            lean_toolchain_path="lean-toolchain", work_dir=str(root / "work"),
+            output=str(root / "report.json"), source_url="", source_sha256="", tombstone_url="",
+            renderer_commit=self.RENDERER, workflow_url=self.WORKFLOW,
+        )
+        values.update(extra)
+        return argparse.Namespace(**values)
+
+    def run_prepare(self, root: Path, **extra) -> dict:
+        from scripts import render_challenge
+
+        def clone(_url, _commit, destination):
+            destination.mkdir(parents=True)
+
+        with mock.patch.object(render_challenge, "clone_commit", side_effect=clone):
+            self.assertEqual(render_challenge.prepare(self.prepare_args(root, **extra)), 0)
+        return json.loads((root / "report.json").read_text())
+
+    def test_a_dependency_solution_path_settles_as_the_submitters(self):
+        with tempfile.TemporaryDirectory() as raw:
+            report = self.run_prepare(Path(raw))
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["renderer_commit"], self.RENDERER)
+        self.assertEqual(report["workflow_url"], self.WORKFLOW)
+        self.assertEqual(report["source"]["solution_path"], ".lake/packages/MeanResidue/Solution.lean")
+        self.assertEqual(report["source"]["repository_url"], "https://github.com/example/project")
+        self.assertEqual(report["diagnostics_schema_version"], 1)
+        [diagnostic] = report["diagnostics"]
+        self.assertEqual(diagnostic["code"], "solution.unsafe_render_path")
+        self.assertEqual(diagnostic["owner"], "submitter")
+        self.assertFalse(diagnostic["retryable"])
+        self.assertEqual(diagnostic["field"], "comparator.solution_module")
+        self.assertIn("a dependency defines a module with the same name", diagnostic["summary"])
+        self.assertIn("Rename the Solution module", diagnostic["next_action"])
+
+    def test_an_unsafe_challenge_path_names_the_challenge(self):
+        with tempfile.TemporaryDirectory() as raw:
+            report = self.run_prepare(
+                Path(raw), challenge_path="../Challenge.lean", solution_path="Solution.lean"
+            )
+        [diagnostic] = report["diagnostics"]
+        self.assertEqual(diagnostic["code"], "challenge.unsafe_render_path")
+        self.assertIn("Rename the Challenge module", diagnostic["next_action"])
+
+    def test_an_unbound_preparation_failure_keeps_only_its_errors(self):
+        # Without the run identity the reviewer cannot trust the diagnosis, so
+        # it stays a failure the reviewer retries, as before.
+        with tempfile.TemporaryDirectory() as raw:
+            report = self.run_prepare(Path(raw), renderer_commit="", workflow_url="")
+        self.assertEqual(report["status"], "error")
+        self.assertNotIn("diagnostics", report)
+        self.assertNotIn("source", report)
+        self.assertEqual(len(report["errors"]), 1)
+
+    def test_a_palomar_preparation_failure_is_not_the_submitters(self):
+        from scripts import render_challenge
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            with mock.patch.object(
+                render_challenge, "clone_commit", side_effect=VerificationError("clone failed")
+            ):
+                render_challenge.prepare(self.prepare_args(root, solution_path="Solution.lean"))
+            report = json.loads((root / "report.json").read_text())
+        self.assertEqual(report["status"], "error")
+        self.assertNotIn("diagnostics", report)
+
+    def test_the_prepare_cli_accepts_the_run_identity(self):
+        from scripts import render_challenge
+
+        parsed = render_challenge.parser().parse_args([
+            "prepare", "--repository", "a/b", "--commit", "1" * 40, "--challenge-sha256", "2" * 64,
+            "--challenge-path", "C.lean", "--solution-path", "S.lean", "--comparator-config-path", "c.json",
+            "--lakefile-path", "lakefile.toml", "--lean-toolchain-path", "lean-toolchain",
+            "--project-path", "", "--work-dir", "w", "--output", "o",
+            "--renderer-commit", self.RENDERER, "--workflow-url", self.WORKFLOW,
+        ])
+        self.assertEqual((parsed.renderer_commit, parsed.workflow_url), (self.RENDERER, self.WORKFLOW))
+
+    def oversized(self, root: Path, relative: str = "PalomarChallenge/index.html") -> Path:
+        from scripts.render_challenge import MAX_RENDER_FILE_BYTES
+
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as handle:
+            handle.truncate(MAX_RENDER_FILE_BYTES + 1)
+        return path
+
+    def test_an_oversized_page_is_the_submitters_with_a_next_step(self):
+        from scripts.render_challenge import (
+            RENDER_TOO_LARGE_CODE,
+            RenderOutputFileTooLarge,
+            render_failure_diagnostic,
+            validate_output_file,
+        )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = self.oversized(root)
+            with self.assertRaises(RenderOutputFileTooLarge) as caught:
+                validate_output_file(path, root)
+        diagnostic = render_failure_diagnostic(caught.exception, "sanitize")
+        self.assertEqual(diagnostic["code"], RENDER_TOO_LARGE_CODE)
+        self.assertEqual(diagnostic["owner"], "submitter")
+        self.assertFalse(diagnostic["retryable"])
+        self.assertIn("rendered Challenge page is too large", diagnostic["summary"])
+        self.assertIn("PalomarChallenge/index.html", diagnostic["summary"])
+        self.assertIn("8 MiB", diagnostic["summary"])
+        self.assertIn("Split or trim the Challenge", diagnostic["next_action"])
+
+    def test_the_sanitizer_reports_an_oversized_page_on_its_channel(self):
+        from scripts.render_challenge import (
+            RENDER_TOO_LARGE_EXIT,
+            RenderOutputFileTooLarge,
+            read_render_too_large_diagnostic,
+            sanitize_command,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw_output = root / "raw"
+            clean_output = root / "clean"
+            clean_output.mkdir()
+            self.oversized(raw_output)
+            channel = root / "diagnostic.json"
+            audit_declarations = root / "audit-declarations.json"
+            audit_declarations.write_text("[]", encoding="utf-8")
+            args = argparse.Namespace(
+                challenge=str(root / "Challenge.lean"), solution=str(root / "Solution.lean"),
+                comparator=str(root / "comparator.json"), challenge_module="PalomarChallenge",
+                lean=sys.executable, input_dir=str(raw_output), output_dir=str(clean_output),
+                diagnostic_out=str(channel), audit_declarations=str(audit_declarations),
+            )
+            with mock.patch(
+                "scripts.render_challenge.parsed_challenge_metadata",
+                return_value={"schema_version": 1, "declarations": []},
+            ):
+                self.assertEqual(sanitize_command(args), RENDER_TOO_LARGE_EXIT)
+            error = read_render_too_large_diagnostic(channel, (raw_output, clean_output))
+        self.assertIsInstance(error, RenderOutputFileTooLarge)
+        self.assertEqual(error.relative, "PalomarChallenge/index.html")
+
+    def test_an_oversize_claim_is_measured_before_it_is_believed(self):
+        from scripts.render_challenge import (
+            RENDER_TOO_LARGE_CODE,
+            RenderOutputFileTooLarge,
+            read_render_too_large_diagnostic,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "out"
+            (output / "Challenge").mkdir(parents=True)
+            (output / "Challenge" / "index.html").write_text("<html></html>")
+            channel = root / "diagnostic.json"
+            valid = {
+                "schema_version": 1, "code": RENDER_TOO_LARGE_CODE,
+                "path": "Challenge/index.html", "bytes": 1,
+            }
+            for document in (
+                valid,
+                {**valid, "path": "../outside.html"},
+                {**valid, "path": "Missing/index.html"},
+                {**valid, "extra": True},
+                {**valid, "code": "challenge.other"},
+            ):
+                with self.subTest(document=document):
+                    channel.write_text(json.dumps(document))
+                    with self.assertRaises(VerificationError) as caught:
+                        read_render_too_large_diagnostic(channel, (output,))
+                    self.assertNotIsInstance(caught.exception, RenderOutputFileTooLarge)
+
+    def test_a_shadowed_challenge_found_at_render_is_the_submitters(self):
+        from scripts.render_challenge import (
+            SubmitterRenderError,
+            module_root_shadowed,
+            render_failure_diagnostic,
+        )
+
+        error = SubmitterRenderError.adopt(module_root_shadowed("Challenge", "CKN"))
+        diagnostic = render_failure_diagnostic(error, "literate")
+        self.assertEqual(diagnostic["code"], "challenge.module_root_shadowed")
+        self.assertEqual(diagnostic["owner"], "submitter")
+        self.assertFalse(diagnostic["retryable"])
+
+    def test_transient_and_untyped_failures_stay_palomars_and_retryable(self):
+        from scripts.render_challenge import render_failure_diagnostic
+
+        for error in (
+            VerificationError("render output file exceeds the per-file cap: Challenge/index.html"),
+            subprocess.TimeoutExpired(["lake"], 1),
+            RuntimeError("network unreachable"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                diagnostic = render_failure_diagnostic(error, "literate")
+                self.assertNotEqual(diagnostic["owner"], "submitter")
+                self.assertTrue(diagnostic["retryable"])

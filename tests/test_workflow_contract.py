@@ -267,6 +267,21 @@ class ConfidentialSourceWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(f'{flag} "${variable}"', step["run"])
 
+    def test_render_prepare_names_the_renderer_and_run(self):
+        # A submitter-owned preparation failure is settled only when its report
+        # is bound to the same renderer commit and run as an execution report.
+        step = next(step for step in job_steps("render-challenge.yml") if step.get("id") == "prepare")
+        self.assertEqual(step["env"]["RENDERER_COMMIT"], PIPELINE_REF)
+        self.assertIn('--renderer-commit "$RENDERER_COMMIT"', step["run"])
+        execute = next(
+            step for step in job_steps("render-challenge.yml")
+            if "scripts.render_challenge execute" in step.get("run", "")
+        )
+        workflow_url = next(
+            line.strip() for line in execute["run"].splitlines() if "--workflow-url" in line
+        )
+        self.assertIn(workflow_url.rstrip(" \\"), step["run"])
+
     def test_verify_reads_the_source_tarball_from_its_inputs(self):
         # The verifier's event file is toJSON(inputs), so the three call
         # inputs reach `verify_submission.py prepare` without new arguments.
