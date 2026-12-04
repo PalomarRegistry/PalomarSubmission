@@ -250,11 +250,29 @@ class ConfidentialSourceWorkflowTests(unittest.TestCase):
                 refusal = profile[names.index("Refuse an unsupported execution profile")]
                 self.assertEqual(
                     refusal["if"],
-                    "inputs.source_url && inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1'",
+                    "inputs.source_url && (inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1'"
+                    " || inputs.execution_profile == 'palomar-baif-c8a-48xlarge-v1')",
                 )
                 self.assertIn("exit 1", refusal["run"])
                 resolve = next(i for i, step in enumerate(profile) if step.get("id") == "resolve")
                 self.assertLess(names.index("Refuse an unsupported execution profile"), resolve)
+
+    def test_shared_host_runs_no_root_step(self):
+        # The BAIF runner has no sudo: the disk cleanup is skipped there and the
+        # bubblewrap dependencies are installed only when missing.
+        for name, job in (("submission.yml", "verify"), ("render-challenge.yml", "render")):
+            with self.subTest(name):
+                workflow = parsed(name)
+                self.assertEqual(workflow["jobs"]["profile"]["outputs"]["provider"],
+                                 "${{ steps.resolve.outputs.provider }}")
+                steps = workflow["jobs"][job]["steps"]
+                disk = next(step for step in steps if step.get("name") == "Free disk space")
+                self.assertTrue(disk["if"].endswith("needs.profile.outputs.provider != 'baif-self-hosted'"))
+                bwrap = next(step for step in steps if step.get("name") == "Build pinned bubblewrap")
+                guarded = bwrap["run"].split("if ! dpkg-query", 1)
+                self.assertEqual(len(guarded), 2)
+                self.assertNotIn("sudo", guarded[0])
+                self.assertIn("sudo apt-get install", guarded[1].split("\n          fi\n", 1)[0])
 
     def test_render_passes_the_source_tarball_to_prepare(self):
         step = next(step for step in job_steps("render-challenge.yml") if step.get("id") == "prepare")
