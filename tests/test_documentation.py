@@ -109,7 +109,7 @@ class SecurityPolicyMatchesTheWorkflowTests(unittest.TestCase):
         self.assertEqual(budgets, {19800}, "SECURITY.md documents one allowance for these profiles")
         self.assertIn("19,800 seconds", SECURITY)
         for identifier, profile in catalogue["profiles"].items():
-            if profile["runner"]["provider"] == "aws-self-hosted":
+            if profile["runner"]["provider"] in ("aws-self-hosted", "baif-self-hosted"):
                 limits = profile["limits"]
                 self.assertIn(f"`{identifier}`", SECURITY)
                 self.assertIn(f"{limits['execution_budget_seconds']:,} seconds", SECURITY)
