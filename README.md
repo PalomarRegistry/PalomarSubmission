@@ -252,6 +252,15 @@ false, or any other JSON value does not disable or block verification, and a
 submitted `external_kernels` is rejected. The trusted runner writes a separate
 protected configuration that registers the toolchain's bundled NanoDa kernel
 and passes that copy to `lake comparator`. Lean and NanoDa must both accept.
+If NanoDa alone aborts with the recognized worker-stack diagnostic after Lean
+accepts, Palomar automatically tries once more on the same frozen exports.
+Comparator must pass with Lean's kernel; a separate protected NanoDa replay
+must also pass, using one worker with a 1 GiB stack. This does not rebuild the
+submission, add a submitter setting, or raise the runner's resource limits.
+The rare retry uses the bundled NanoDa when it supports configurable stacks,
+or the authenticated NanoDa from the release pinned in `checker-revisions.json`.
+The report records the initial abort, the checker provenance and the replay
+configuration under `nanoda_stack_retry`.
 The runner then replays the exact protected Solution export with con-ron in a
 separate sandbox. A recognized inductive-support decline, fuel exhaustion, or
 authenticated capacity limit can leave that advisory replay inconclusive;
@@ -270,7 +279,7 @@ can select an update. The runner authenticates both digests, stores the executab
 outside candidate-writable paths, and requires the same positive and negative
 controls before using it. Download, authentication or control failures stop
 verification. The initial update uses con-ron from Lean 4.36.0-rc1 for the four
-supported Lean 4.35 releases; Lean, Lake, the exporter and NanoDa stay pinned to
+supported Lean 4.35 releases; Lean, Lake and the exporter stay pinned to
 the submitted source toolchain. `tool_digests` records the executable actually
 run, and `con_ron_checker` records the release provenance in the archived public
 mechanical report. Updating the manifest requires the normal repository review,
