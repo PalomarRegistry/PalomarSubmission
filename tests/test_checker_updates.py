@@ -103,6 +103,24 @@ class CheckerUpdatesTests(unittest.TestCase):
             ):
                 checker_updates.selected_revision("leanprover/lean4:v4.35.0")
 
+    def test_stack_retry_uses_the_bundled_or_manifest_checker(self):
+        source = "leanprover/lean4:v4.35.0-rc3"
+        bundled = Path("bundled")
+        dest = Path("trusted-retry")
+        with patch.object(checker_updates, "download") as download:
+            path, provenance = checker_updates.materialize_nanoda_retry(
+                source, bundled, dest, stack_supported=True,
+            )
+        self.assertEqual(path, bundled)
+        self.assertEqual(provenance, {"kind": "bundled", "source_toolchain": source})
+        download.assert_not_called()
+        with patch.object(checker_updates, "_materialize") as materialize:
+            checker_updates.materialize_nanoda_retry(source, bundled, dest, stack_supported=False)
+        self.assertEqual(materialize.call_args.args[:4], (source, bundled, dest, "nanoda_bin"))
+        self.assertEqual(
+            materialize.call_args.args[4](), checker_updates.checker_manifest()["nanoda_stack_retry"],
+        )
+
     def test_release_commit_checks_cover_updates_outside_the_cold_build_fixture(self):
         revisions = checker_updates.revision_manifest()
         revisions["leanprover/lean4:v4.35.0-rc3"] = {

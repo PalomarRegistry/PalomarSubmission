@@ -1,4 +1,4 @@
-"""Interpret trusted con-ron outcomes without trusting declaration-name text."""
+"""Interpret checker outcomes without trusting declaration-name text."""
 
 from __future__ import annotations
 
@@ -6,6 +6,19 @@ import re
 from typing import Any
 
 STATUS_LINE = re.compile(r"^con-ron: (?:accepted |rejected: |declined: |error: )", re.MULTILINE)
+
+
+def nanoda_stack_overflow(returncode: int, log: str) -> bool:
+    """Recognize the worker abort, not a proof rejection or a generic signal."""
+    lines = set(log.splitlines())
+    return returncode == 1 and {
+        "nanoda kernel rejected the solution",
+        "Lean default kernel accepts the solution",
+        "error: nanoda exited with 134",
+        "fatal runtime error: stack overflow, aborting",
+    } <= lines and any(
+        re.fullmatch(r"thread 'thread_\d+' \(\d+\) has overflowed its stack", line) for line in lines
+    )
 
 
 def con_ron_outcome(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:

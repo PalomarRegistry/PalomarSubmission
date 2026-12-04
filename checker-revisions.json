@@ -1,5 +1,11 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "nanoda_stack_retry": {
+    "release_tag": "v4.37.0-rc1",
+    "release_commit": "0b77e12952ad39077d80d8bd6b66d601f225c321",
+    "archive_sha256": "2e1bbb832870bb81b7131cb70b13aec2cc7ed9f22e2bdbb236b86076ae20382d",
+    "binary_sha256": "5c34d6124b19dfd23c7d0377b520893cf8adec5c23fa0c809dde9e38eb201ffe"
+  },
   "con_ron": {
     "leanprover/lean4:v4.35.0-rc2": {
       "release_tag": "v4.36.0-rc1",
