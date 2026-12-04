@@ -68,6 +68,10 @@ has no Palomar state or credentials and is not itself a registry submission.
 Every mechanical report records the profile id and digest.
 
 Production normally uses `palomar-namespace-16x32-v1` (16 CPU / 32 GiB).
+A Challenge render inheriting that profile runs on the smaller
+`palomar-namespace-8x16-v1` runner (8 CPU / 16 GiB), named by the catalogue's
+`render` map: it builds one file under a fixed 12 GiB sandbox, and its request
+still records the inherited profile.
 The approved `palomar-namespace-32x64-v1` profile provides 32 CPU / 64 GiB
 with the same execution budget. PalomarServer may authorize one automatic retry
 on that tier for an allowlisted authenticated GitHub account after Reviewer has

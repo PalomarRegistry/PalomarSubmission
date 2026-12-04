@@ -554,7 +554,9 @@ technical details can safely become public.
 
 The `profile` job maps an approved identifier to trusted runner labels. Inputs
 cannot supply runner labels or resource limits. The catalogue's default,
-`palomar-namespace-16x32-v1`, is where verification and rendering run;
+`palomar-namespace-16x32-v1`, is where verification runs. A render that
+inherits it runs on `palomar-namespace-8x16-v1` instead, through the catalogue's
+`render` map, which may name only Namespace profiles;
 `palomar-standard-v1` is the hosted profile an operator may still select.
 `ci.yml` proves the real bubblewrap, cgroup and `lake comparator` boundary on
 both runner types on every change, the Namespace leg with the root cgroup
