@@ -78,6 +78,10 @@ while true; do
     continue
   fi
   log "starting runner $name"
+  # Unlike the riemann-hypothesis units this has no ProtectProc, ProtectKernelTunables or
+  # ProtectKernelLogs: their /proc overmounts stop bubblewrap mounting a fresh /proc, and a hidden
+  # PID 1 makes the verifier take its non-systemd path. /run/user/$uid (which ProtectHome hides)
+  # is bound back for the user manager's bus.
   # Runs in the user's slice, under its memory ceiling. All CPUs, unpinned, shared with the
   # riemann-hypothesis runners. The OOM score makes the kernel end this job first if the host
   # as a whole runs short.
@@ -91,12 +95,11 @@ while true; do
     -p Environment="ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/palomar-runner/job-started.sh" \
     -p Environment="RUNNER_TOOL_CACHE=$TOOL_CACHE" -p Environment="AGENT_TOOLSDIRECTORY=$TOOL_CACHE" \
     -p Environment="ImageOS=ubuntu24" \
-    -p PrivateTmp=yes -p ProtectProc=invisible -p NoNewPrivileges=yes -p ProtectSystem=strict \
-    -p ProtectHome=tmpfs -p BindPaths="$H" -p ReadWritePaths="$TOOL_CACHE" \
+    -p PrivateTmp=yes -p NoNewPrivileges=yes -p ProtectSystem=strict \
+    -p ProtectHome=tmpfs -p BindPaths="$H" -p BindPaths="/run/user/$uid" -p ReadWritePaths="$TOOL_CACHE" \
     -p InaccessiblePaths=/srv -p InaccessiblePaths=-/etc/rh-buildq \
     -p InaccessiblePaths=-/var/lib/rh-runner -p InaccessiblePaths=/var/lib/palomar-runner \
-    -p PrivateDevices=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes \
-    -p ProtectKernelLogs=yes -p ProtectClock=yes -p RestrictSUIDSGID=yes \
+    -p PrivateDevices=yes -p ProtectKernelModules=yes -p ProtectClock=yes -p RestrictSUIDSGID=yes \
     -p IPAddressDeny="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fd00::/8 fe80::/10" \
     -p LimitNOFILE=1048576 -p LimitSTACK=infinity -p TasksMax=infinity -p OOMScoreAdjust=500 \
     -p KillMode=control-group -p RuntimeMaxSec=25h \
