@@ -22,10 +22,14 @@ Verso sources. The complete source digest is checked before applying the
 conditional server/private import-level fix. The same authenticated source also
 gets a Palomar fix to docstring attribution: Verso missed the definition site of a
 structure or class with a dotted name (such as `structure A.B`), gave its docstring
-to the first documented field, and then failed with `Duplicate document ID`. Render
-reports record the upstream fix, the Palomar `fixes`, and before/after source
-digests in `verso_backport`; `verso_commit` identifies the unpatched release, and
-`renderer_commit` identifies the backport implementation.
+to the first documented field, and then failed with `Duplicate document ID`. It also
+gets the docstring attribution fix of [Verso #1089](https://github.com/leanprover/verso/pull/1089):
+when an attribute defines a further constant with its own docstring, as Mathlib's
+`@[to_additive Foo /-- ... -/]` does, Verso gave the declaration's docstring to that
+constant too and failed the same way. Render reports record the upstream commits,
+the `fixes`, and before/after source digests in `verso_backport`; `verso_commit`
+identifies the unpatched release, and `renderer_commit` identifies the backport
+implementation.
 
 [**Submit a Lean-verified result →**](https://submit.palomar-registry.org)
 
