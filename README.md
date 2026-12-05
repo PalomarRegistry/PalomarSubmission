@@ -67,9 +67,11 @@ declarations is verified and reviewed as a whole. CI then:
    comparator`, `leanexport`, `leanchecker` and the bundled independent
    kernels;
 3. compiles the Challenge against frozen, canonical Mathlib, Tau Ceti, or
-   CSLib output; Mathlib comes from its official cache, while Tau Ceti and
-   CSLib are built from source, limited to the modules the submission imports
-   and their import closure;
+   CSLib output; Mathlib comes from its official cache, Tau Ceti from its
+   trusted clean-build cache where that has the pinned commit
+   ([`docs/tauceti-cache-trust.md`](docs/tauceti-cache-trust.md)), and
+   everything else is built from source, limited to the modules the
+   submission imports and their import closure;
 4. computes the transitive source closure of the Challenge and verifies every
    byte in it;
 5. builds the Solution under Palomar's own bubblewrap sandbox, exports the
@@ -269,13 +271,16 @@ an official patch release can add a toolchain-bump commit to the previous
 release while `master` has already advanced on the next release line. Arbitrary,
 nightly, and repository-local tags do not broaden the trusted history.
 
-Tau Ceti revisions on canonical `TauCetiProject/TauCeti` `main` are supported,
-subject to the submission toolchain minimum and exact pinned manifest closure.
-The `accepted_revisions` list adds historical exceptions to the canonical
-ancestry rule; it does not restrict Tau Ceti to those revisions. In particular,
-the old Lean 4.31 revision in that list is retained for historical provenance,
-not recommended for new submissions. Pin a full canonical commit with a
-supported toolchain and preserve that commit's complete dependency closure.
+Tau Ceti is instead pinned at a tagged commit (`tagged_pins_only`): one named
+by a toolchain tag such as `v4.36.0`, or by a nightly snapshot tag
+`main-YYYY-MM-DD`, whose newest is the last line of
+`git ls-remote --tags https://github.com/TauCetiProject/TauCeti 'main-*'`.
+Those are the commits Tau Ceti's trusted cache has exact maps for. Any other
+Tau Ceti pin fails in preparation with `dependency.untagged_pin`, before any
+build. The submission toolchain minimum and exact pinned manifest closure
+still apply. The `accepted_revisions` list keeps its historical exceptions;
+the old Lean 4.31 revision there is retained for provenance, not recommended
+for new submissions. Registry corrections do not re-check pins.
 
 Independent kernel replay is a registry invariant, not a submitter option.
 The optional `enable_nanoda` field in a submitted `comparator.json` is retained

@@ -295,6 +295,11 @@ SANDBOX_ENVIRONMENT = (
     "MATHLIB_CACHE_DIR",
     "MATHLIB_CACHE_GET_URL",
     "LAKE_PKG_URL_MAP",
+    # Set only for a qualified root's trusted Lake cache restore (build_allowlisted_roots);
+    # stripped from every inherited environment by `strip_trusted_lake_cache_environment`.
+    "LAKE_CACHE_DIR",
+    "LAKE_CONFIG",
+    "LAKE_NO_CACHE",
     "COMPARATOR_BWRAP",
     "PALOMAR_PROTECTED_CHALLENGE_MODULE",
 )
@@ -351,6 +356,8 @@ class ResourceExhausted(VerificationError):
         )
 
 
+# Stages whose workload is Palomar's preparation of allowlisted dependencies.
+TRUSTED_DEPENDENCY_STAGES = frozenset({"trusted-cache", "trusted-roots"})
 DIAGNOSTICS_SCHEMA_VERSION = 1
 MAX_DIAGNOSTICS = 50
 PALOMAR_OWNED_STAGES = frozenset(
@@ -879,8 +886,8 @@ def workflow_output(**values: str) -> None:
             handle.write(f"{key}={value}\n")
 
 
-def clone_commit(url: str, commit: str, destination: Path) -> None:
-    destination.mkdir(parents=True)
+def public_git_environment() -> dict[str, str]:
+    """Git for public HTTPS reads before any sandbox exists, with no user configuration."""
     git_env = os.environ.copy()
     git_env.update(
         {
@@ -890,6 +897,12 @@ def clone_commit(url: str, commit: str, destination: Path) -> None:
             "GIT_LFS_SKIP_SMUDGE": "1",
         }
     )
+    return git_env
+
+
+def clone_commit(url: str, commit: str, destination: Path) -> None:
+    destination.mkdir(parents=True)
+    git_env = public_git_environment()
     git = [
         "git",
         "-c",
@@ -1630,6 +1643,12 @@ def prepare(args: argparse.Namespace) -> int:
         except Exception as error:  # independent preflight group
             add_issue("comparator-config", error)
 
+        if correction is None:
+            try:
+                require_tagged_pins(project, env=public_git_environment())
+            except Exception as error:  # independent preflight group
+                add_issue("dependency-provenance", error)
+
         if preflight_issues:
             report["stage"] = "preflight"
             for issue_stage, issue in preflight_issues:
@@ -2050,6 +2069,12 @@ def allowed_roots() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         include_semver_release_tags = root.get("include_semver_release_tags", False)
         trust_level = root.get("trust_level")
         repository_aliases = root.get("repository_aliases", [])
+        trusted_lake_cache = root.get("trusted_lake_cache")
+        if trusted_lake_cache is not None and (
+            not isinstance(repository, str)
+            or not valid_trusted_lake_cache_config(trusted_lake_cache, repository)
+        ):
+            raise VerificationError(f"invalid trusted Lake cache configuration: {repository!r}")
         if (
             not isinstance(repository, str)
             or github_repository(f"https://github.com/{repository}") != repository
@@ -2063,6 +2088,7 @@ def allowed_roots() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
             )
             or len(set(accepted_revisions)) != len(accepted_revisions)
             or type(include_semver_release_tags) is not bool
+            or type(root.get("tagged_pins_only", False)) is not bool
             or trust_level not in {"high", "qualified"}
             or root.get("include_pinned_manifest_closure") is not True
             or not isinstance(repository_aliases, list)
@@ -2095,6 +2121,76 @@ def git_environment(source: Path, base_env: dict[str, str]) -> dict[str, str]:
     }
 
 
+# A root with `tagged_pins_only` (Tau Ceti) may be pinned only at a commit that one of its
+# own toolchain tags (`v4.36.0`, `v4.37.0-rc1`, `v4.35.0+patch1`) or nightly snapshot tags
+# (`main-2026-11-28`) names: the commits its trusted Lake cache channel has exact maps for,
+# and the ones a submitter can find. The tags only select commits; trust in the cached
+# bytes comes from the channel (docs/tauceti-cache-trust.md), and a pin whose map is
+# missing still builds from verified source.
+TAGGED_PIN_RE = re.compile(
+    r"^(?:v[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?(?:\+[A-Za-z0-9.]+)?"
+    r"|main-[0-9]{4}-[0-9]{2}-[0-9]{2})$"
+)
+
+
+def pin_tags(repository: str, revision: str, *, env: dict[str, str]) -> list[str]:
+    """The canonical repository's toolchain and snapshot tags that name `revision`."""
+    # The remote is always this fixed HTTPS URL; callers' environments carry no URL rewrites.
+    git = ["git", "-c", "core.hooksPath=/dev/null"]
+    return [
+        tag
+        for tag in revision_release_tags(
+            git, revision, env=env, remote=f"https://github.com/{repository}"
+        )
+        if TAGGED_PIN_RE.fullmatch(tag)
+    ]
+
+
+def untagged_pin(repository: str, revision: str) -> VerificationError:
+    command = f"git ls-remote --tags https://github.com/{repository} 'main-*'"
+    return VerificationError(
+        f"lake-manifest.json pins {repository} at {revision}, which none of its toolchain "
+        "tags (such as v4.36.0) or nightly snapshot tags (main-YYYY-MM-DD) names",
+        code="dependency.untagged_pin",
+        path="lake-manifest.json",
+        next_action=(
+            f"Pin {repository} at a tagged commit: a toolchain tag such as v4.36.0, or a "
+            f"nightly snapshot tag, of which the newest is the last line of `{command}`. "
+            "Update the dependency's rev, run `lake update` for it, rebuild, commit, and "
+            "make a new submission."
+        ),
+    )
+
+
+def require_tagged_pins(project: Path, *, env: dict[str, str]) -> None:
+    """Fail before any build when a `tagged_pins_only` root is pinned at an untagged commit.
+
+    Registry corrections never call this: registered entries keep the pins they were
+    verified with. A malformed manifest is left for the dependency stages to report.
+    """
+    try:
+        packages = manifest_packages(project)
+    except (VerificationError, ValueError, OSError):
+        return
+    roots, aliases = allowed_roots()
+    for root in roots:
+        if not root.get("tagged_pins_only"):
+            continue
+        repository = str(root["repository"])
+        for package in packages:
+            if canonical_repository(str(package["repository"]), aliases).lower() != repository.lower():
+                continue
+            revision = package["revision"]
+            if revision in root.get("accepted_revisions", []):
+                continue
+            try:
+                tags = pin_tags(repository, revision, env=env)
+            except (VerificationError, subprocess.TimeoutExpired):
+                return  # GitHub did not answer; the dependency stage asks again.
+            if not tags:
+                raise untagged_pin(repository, revision)
+
+
 def verify_official_revision(
     package_dir: Path,
     *,
@@ -2104,10 +2200,16 @@ def verify_official_revision(
     accepted_revisions: list[str] | None = None,
     git_env: dict[str, str],
     include_semver_release_tags: bool = False,
+    tagged_pins_only: bool = False,
 ) -> None:
     """Require a package commit to occur in the canonical repository's official history."""
     if revision in (accepted_revisions or []):
         return
+    if tagged_pins_only:
+        # The tags replace ancestry: a toolchain tag may name a commit off the branch.
+        if pin_tags(repository, revision, env=git_env):
+            return
+        raise untagged_pin(repository, revision)
     fetched_ref = "refs/remotes/palomar-official/head"
     git = [
         "git",
@@ -2202,6 +2304,7 @@ def package_allowlist(
                 include_semver_release_tags=bool(
                     root.get("include_semver_release_tags", False)
                 ),
+                tagged_pins_only=bool(root.get("tagged_pins_only", False)),
             )
             nested = manifest_packages(package_dir)
             closure = {root_package["name"]}
@@ -2520,6 +2623,429 @@ def nested_package_links(
     return nested.resolve()
 
 
+# --- Trusted Lake cache of a qualified root -------------------------------------------
+#
+# A qualified root may name an official Lake artifact cache channel whose maps only a
+# clean, cache-free build of its canonical branch publishes (docs/tauceti-cache-trust.md).
+# Palomar trusts those bytes as it trusts Mathlib's cache. It never runs Lake with network:
+# a verifier-selected curl fetches maps and archives into a disposable directory, Lake reads
+# that directory offline, and every module Lake cannot restore is built from verified source.
+
+TRUSTED_LAKE_CACHE_KEYS = frozenset(
+    {"artifact_endpoint", "revision_endpoint", "repository"}
+)
+TRUSTED_LAKE_CACHE_ENDPOINT_RE = re.compile(
+    r"^https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[A-Za-z0-9_-]+)+$"
+)
+LAKE_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+LAKE_ARTIFACT_NAME_RE = re.compile(r"^(?P<hash>[0-9a-f]{16})\.(?P<ext>[a-z]{1,16})$")
+LAKE_TOOLCHAIN_RE = re.compile(r"^leanprover/lean4:[A-Za-z0-9._-]+$")
+MAX_TRUSTED_LAKE_CACHE_MAP_BYTES = 64 * 1024**2
+MAX_TRUSTED_LAKE_CACHE_ENTRIES = 250_000
+MAX_TRUSTED_LAKE_CACHE_FILE_BYTES = 256 * 1024**2
+MAX_TRUSTED_LAKE_CACHE_BYTES = 16 * 1024**3
+# Below this many root modules, compiling the import closure from source is faster than
+# fetching a whole map's archives. Measured on palomar-namespace-16x32-v1 (28 Nov 2026):
+# about 0.18 s per TauCeti module from source, about 50 s to fetch and stage a map.
+TRUSTED_LAKE_CACHE_MIN_MODULES = 400
+TRUSTED_LAKE_CACHE_DOWNLOAD_SECONDS = 1800
+TRUSTED_LAKE_CACHE_DOWNLOAD_PROPERTIES = (
+    "MemoryMax=2G",
+    "TasksMax=256",
+    "LimitNOFILE=16384",
+    f"LimitFSIZE={MAX_TRUSTED_LAKE_CACHE_FILE_BYTES}",
+)
+TRUSTED_LAKE_CACHE_ENVIRONMENT = ("LAKE_CACHE_DIR", "LAKE_CONFIG", "LAKE_NO_CACHE")
+
+
+def strip_trusted_lake_cache_environment(environment: dict[str, str]) -> dict[str, str]:
+    """Keep inherited Lake cache settings out of every sandboxed phase."""
+    for name in (*TRUSTED_LAKE_CACHE_ENVIRONMENT, "LAKE_ARTIFACT_CACHE", "LAKE_RESTORE_ARTIFACTS"):
+        environment.pop(name, None)
+    return environment
+
+
+def valid_trusted_lake_cache_config(value: object, repository: str) -> bool:
+    if not isinstance(value, dict) or set(value) != TRUSTED_LAKE_CACHE_KEYS:
+        return False
+    return (
+        all(
+            isinstance(value[key], str) and TRUSTED_LAKE_CACHE_ENDPOINT_RE.fullmatch(value[key])
+            for key in ("artifact_endpoint", "revision_endpoint")
+        )
+        and value["repository"] == repository
+    )
+
+
+def lake_toolchain_scope(toolchain: str) -> str:
+    """Lake's revision-map directory for an official toolchain (`toolchain2Dir`)."""
+    if not LAKE_TOOLCHAIN_RE.fullmatch(toolchain):
+        raise VerificationError(f"trusted Lake cache toolchain is not an official release: {toolchain!r}")
+    return toolchain.replace("/", "--").replace(":", "---")
+
+
+@dataclass(frozen=True)
+class TrustedLakeCacheMap:
+    """The validated input-to-archive mappings Palomar will offer Lake."""
+
+    schema: str
+    entries: dict[str, str]
+
+
+def _trusted_lake_cache_tools() -> tuple[Path, Path]:
+    curl = shutil.which("curl", path="/usr/bin:/bin")
+    env_tool = shutil.which("env", path="/usr/bin:/bin")
+    if not curl or not env_tool:
+        raise VerificationError("trusted Lake cache download tools are unavailable")
+    return Path(curl).resolve(strict=True), Path(env_tool).resolve(strict=True)
+
+
+def _trusted_lake_cache_curl(
+    pairs: list[tuple[str, Path]],
+    *,
+    work: Path,
+    destination: Path,
+    environment: dict[str, str],
+    executable_paths: list[Path],
+    tools: dict[Path, str],
+) -> None:
+    """Fetch fixed-host HTTPS URLs into one directory with a verifier-selected curl."""
+    if not pairs:
+        return
+    curl, env_tool = _trusted_lake_cache_tools()
+    curl_tools = {**tools, **tool_snapshot([curl, env_tool])}
+    config_dir = work / "curl"
+    if config_dir.exists():
+        shutil.rmtree(config_dir)
+    config_dir.mkdir()
+    lines: list[str] = []
+    for url, path in pairs:
+        if not url.startswith("https://") or path.parent != destination:
+            raise VerificationError("trusted Lake cache download request is malformed")
+        lines.extend([f"url = {json.dumps(url)}", f"output = {json.dumps(str(path))}"])
+    config = config_dir / "download.conf"
+    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    clean_env = {
+        "HOME": str(config_dir.resolve()),
+        "PATH": "/usr/bin:/bin",
+        "TMPDIR": str(config_dir.resolve()),
+        "LANG": "C.UTF-8",
+    }
+    sandboxed_run(
+        [
+            str(env_tool),
+            "-i",
+            *(f"{name}={value}" for name, value in clean_env.items()),
+            str(curl),
+            "--disable",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--remove-on-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--parallel",
+            "--parallel-immediate",
+            "--parallel-max",
+            "128",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "30",
+            "--max-filesize",
+            str(MAX_TRUSTED_LAKE_CACHE_FILE_BYTES),
+            "--config",
+            str(config),
+        ],
+        cwd=config_dir,
+        environment=environment,
+        writable_directories=[destination],
+        readable_paths=sorted({config_dir.resolve(), *system_readable_paths()}),
+        executable_paths=executable_paths,
+        tools=curl_tools,
+        timeout=TRUSTED_LAKE_CACHE_DOWNLOAD_SECONDS,
+        check=False,
+        unrestricted_network=True,
+        resource_properties=TRUSTED_LAKE_CACHE_DOWNLOAD_PROPERTIES,
+    )
+    shutil.rmtree(config_dir)
+
+
+def _downloaded_regular_files(directory: Path, expected: set[str]) -> dict[str, int]:
+    """Sizes of the expected downloads that arrived, refusing anything else."""
+    sizes: dict[str, int] = {}
+    for path in directory.iterdir():
+        info = path.lstat()
+        if path.name not in expected or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise VerificationError(f"unexpected trusted Lake cache download: {path.name!r}")
+        if info.st_size == 0 or info.st_size > MAX_TRUSTED_LAKE_CACHE_FILE_BYTES:
+            raise VerificationError(f"invalid trusted Lake cache download size: {path.name!r}")
+        sizes[path.name] = info.st_size
+    return sizes
+
+
+def parse_trusted_lake_cache_map(raw: bytes) -> tuple[str, dict[str, str]] | None:
+    """Lake's JSON-lines map, or None when it is not the plain module-archive shape."""
+    if len(raw) > MAX_TRUSTED_LAKE_CACHE_MAP_BYTES:
+        return None
+    try:
+        lines = raw.decode("utf-8").splitlines()
+        schema = json.loads(lines[0]) if lines else None
+        rows = [json.loads(line) for line in lines[1:] if line.strip()]
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(schema, str) or len(rows) > MAX_TRUSTED_LAKE_CACHE_ENTRIES:
+        return None
+    entries: dict[str, str] = {}
+    for row in rows:
+        if (
+            not isinstance(row, list)
+            or len(row) != 2
+            or not isinstance(row[0], str)
+            or not LAKE_HASH_RE.fullmatch(row[0])
+            or row[0] in entries
+        ):
+            return None
+        # Structured outputs are not module archives; leaving them out only costs a rebuild.
+        if isinstance(row[1], str) and LAKE_ARTIFACT_NAME_RE.fullmatch(row[1]):
+            entries[row[0]] = row[1]
+    return schema, entries
+
+
+def fetch_trusted_lake_cache_map(
+    config: dict[str, Any],
+    *,
+    toolchain: str,
+    revision: str,
+    work: Path,
+    environment: dict[str, str],
+    executable_paths: list[Path],
+    tools: dict[Path, str],
+) -> TrustedLakeCacheMap | None:
+    """The trusted map published for exactly this revision, or None."""
+    if not submission_contract.SHA_RE.fullmatch(revision):
+        return None
+    scope = lake_toolchain_scope(toolchain)
+    maps_dir = work / "maps"
+    maps_dir.mkdir()
+    name = f"{revision}.jsonl"
+    _trusted_lake_cache_curl(
+        [(f"{config['revision_endpoint']}/{config['repository']}/tc/{scope}/{name}", maps_dir / name)],
+        work=work,
+        destination=maps_dir,
+        environment=environment,
+        executable_paths=executable_paths,
+        tools=tools,
+    )
+    present = _downloaded_regular_files(maps_dir, {name})
+    parsed = parse_trusted_lake_cache_map((maps_dir / name).read_bytes()) if present else None
+    shutil.rmtree(maps_dir)
+    if parsed is None:
+        return None
+    return TrustedLakeCacheMap(parsed[0], parsed[1])
+
+
+def _download_trusted_lake_cache_artifacts(
+    names: set[str],
+    config: dict[str, Any],
+    *,
+    artifacts: Path,
+    work: Path,
+    environment: dict[str, str],
+    executable_paths: list[Path],
+    tools: dict[Path, str],
+) -> None:
+    base = f"{config['artifact_endpoint']}/{config['repository']}"
+    pairs = []
+    for name in sorted(names):
+        match = LAKE_ARTIFACT_NAME_RE.fullmatch(name)
+        if match is None:
+            raise VerificationError(f"invalid trusted Lake cache archive name: {name!r}")
+        # Lake stores every remote artifact as `<hash>.art`, whatever its local extension.
+        pairs.append((f"{base}/{match['hash']}.art", artifacts / name))
+    _trusted_lake_cache_curl(
+        pairs,
+        work=work,
+        destination=artifacts,
+        environment=environment,
+        executable_paths=executable_paths,
+        tools=tools,
+    )
+
+
+LEAN_IMPORT_RE = re.compile(
+    r"^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(?P<module>[A-Za-z_][A-Za-z0-9_'.]*)"
+)
+
+
+def trusted_root_closure_size(root_dir: Path, targets: list[str]) -> int:
+    """Estimate how many root modules the targets reach, from import headers only.
+
+    This only chooses between fetching the cache and building from source, so a
+    misread header costs time, never soundness. No targets means the full default build.
+    """
+    boundary = root_dir.resolve()
+    if not targets:
+        return sum(1 for _ in boundary.rglob("*.lean"))
+    seen: set[str] = set()
+    pending = [target.removeprefix("+") for target in targets]
+    while pending:
+        module = pending.pop()
+        if module in seen or not MODULE_RE.fullmatch(module):
+            continue
+        path = boundary.joinpath(*module.split(".")).with_suffix(".lean")
+        if path.is_symlink() or not path.is_file():
+            continue
+        seen.add(module)
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:400]
+        except OSError:
+            continue
+        pending.extend(
+            match["module"] for line in lines if (match := LEAN_IMPORT_RE.match(line))
+        )
+    return len(seen)
+
+
+def restore_trusted_lake_cache(
+    root: dict[str, Any],
+    *,
+    root_dir: Path,
+    revision: str,
+    build_env: dict[str, str],
+    targets: list[str],
+    work: Path,
+    lake: Path,
+    writable: list[Path],
+    readable_paths: list[Path],
+    executable_paths: list[Path],
+    tools: dict[Path, str],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Stage what the trusted channel holds; return the evidence and the build environment.
+
+    Network access is confined to the verifier's curl, which fetches the trusted map
+    published for exactly the pinned revision, and its archives, into a disposable
+    directory. Lake runs offline: `lake cache add` records the map there, and the caller's
+    ordinary build restores what matches and compiles everything else from source. A small
+    import closure skips the cache, because compiling it is faster than the download. Misses,
+    unavailable services and unusual map shapes therefore only cost build time.
+    """
+    started = time.monotonic()
+    config = root["trusted_lake_cache"]
+    evidence: dict[str, Any] = {
+        "repository": config["repository"],
+        "revision_endpoint": config["revision_endpoint"],
+        "artifact_endpoint": config["artifact_endpoint"],
+        "closure_estimate": trusted_root_closure_size(root_dir, targets),
+        "map_revision": None,
+        "map_entries": 0,
+        "archives": 0,
+        "bytes": 0,
+    }
+
+    def finish(outcome: str, environment: dict[str, str]) -> tuple[dict[str, Any], dict[str, str]]:
+        evidence["outcome"] = outcome
+        evidence["seconds"] = round(time.monotonic() - started, 3)
+        return evidence, environment
+
+    if evidence["closure_estimate"] < TRUSTED_LAKE_CACHE_MIN_MODULES:
+        return finish("small-closure", build_env)
+    try:
+        toolchain = (root_dir / "lean-toolchain").read_text(encoding="utf-8").strip()
+        lake_toolchain_scope(toolchain)
+    except (OSError, UnicodeDecodeError, VerificationError):
+        return finish("unsupported-toolchain", build_env)
+    cache_map = fetch_trusted_lake_cache_map(
+        config,
+        toolchain=toolchain,
+        revision=revision,
+        work=work,
+        environment=build_env,
+        executable_paths=executable_paths,
+        tools=tools,
+    )
+    if cache_map is None:
+        return finish("no-map", build_env)
+    evidence["map_revision"] = revision
+    evidence["map_entries"] = len(cache_map.entries)
+
+    cache_dir = work / "lake-cache"
+    artifacts = cache_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    wanted = set(cache_map.entries.values())
+    _download_trusted_lake_cache_artifacts(
+        wanted,
+        config,
+        artifacts=artifacts,
+        work=work,
+        environment=build_env,
+        executable_paths=executable_paths,
+        tools=tools,
+    )
+    sizes = _downloaded_regular_files(artifacts, wanted)
+    evidence["archives"] = len(sizes)
+    evidence["bytes"] = sum(sizes.values())
+    if evidence["bytes"] > MAX_TRUSTED_LAKE_CACHE_BYTES:
+        raise VerificationError("trusted Lake cache downloads exceed the byte cap")
+    if not sizes:
+        return finish("no-archives", build_env)
+    # Offer Lake only mappings whose archive arrived, so a miss is an ordinary rebuild.
+    map_file = work / "trusted-outputs.jsonl"
+    map_file.write_text(
+        "\n".join(
+            [
+                json.dumps(cache_map.schema),
+                *(
+                    json.dumps([key, value])
+                    for key, value in sorted(cache_map.entries.items())
+                    if value in sizes
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cache_env = build_env.copy()
+    cache_env.update(
+        {
+            "LAKE_CACHE_DIR": str(cache_dir.resolve()),
+            # No cache service is configured, so Lake can never fetch anything itself.
+            "LAKE_CONFIG": str((work / "empty-lake-config.toml").resolve()),
+            "LAKE_NO_CACHE": "true",
+        }
+    )
+    (work / "empty-lake-config.toml").write_text("", encoding="utf-8")
+    added = sandboxed_run(
+        [str(lake), "cache", "add", str(map_file.resolve())],
+        cwd=root_dir,
+        environment=cache_env,
+        writable_directories=[*writable, cache_dir.resolve()],
+        readable_paths=sorted({*readable_paths, work.resolve()}),
+        executable_paths=executable_paths,
+        tools=tools,
+        timeout=EXECUTION_BUDGET_SECONDS,
+        check=False,
+    )
+    if added.returncode:
+        return finish("lake-cache-add-failed", build_env)
+    return finish("staged", cache_env)
+
+
+def _remove_trusted_lake_cache_work(work: Path) -> None:
+    """Delete a disposable cache directory even where Lake made files read-only."""
+    if not work.exists():
+        return
+    for current, directories, _files in os.walk(work):
+        for name in directories:
+            path = Path(current) / name
+            if not path.is_symlink():
+                path.chmod(0o700)
+    shutil.rmtree(work)
+
+
 def trusted_root_targets(root_dir: Path, imports: frozenset[str]) -> list[str] | None:
     """Lake module targets for the imports whose source lies in a trusted root.
 
@@ -2558,14 +3084,18 @@ def build_allowlisted_roots(
     executable_paths: list[Path],
     tools: dict[Path, str],
     required_imports: frozenset[str] | None = None,
-) -> None:
+    use_trusted_lake_cache: bool = True,
+) -> dict[str, dict[str, Any]]:
     """Build non-Mathlib trusted roots from freshly reset Lake state.
 
     With `required_imports`, only the root modules those imports reach are
     built; without it, the root's default targets are. Either way the build
-    runs from the root's verified source in the same sandbox.
+    runs from the root's verified source in the same sandbox. A root with a
+    `trusted_lake_cache` first restores what that channel holds; the returned
+    evidence records it per repository.
     """
     roots, aliases = allowed_roots()
+    evidence: dict[str, dict[str, Any]] = {}
     by_name = {package["name"]: package for package in packages}
     for root in sorted(roots, key=lambda item: item["trust_level"] != "high"):
         repository = str(root["repository"])
@@ -2623,20 +3153,51 @@ def build_allowlisted_roots(
             # Nothing reaches this root; its Lake state stays freshly reset.
             shutil.rmtree(nested)
             continue
+        strip_trusted_lake_cache_environment(build_env)
+        cache_work: Path | None = None
         try:
+            build_readable = readable_paths
+            if use_trusted_lake_cache and root.get("trusted_lake_cache") is not None:
+                cache_work = Path(
+                    tempfile.mkdtemp(prefix=".palomar-trusted-lake-cache-", dir=checkout.parent)
+                ).resolve()
+                work = cache_work
+                evidence[repository], build_env = restore_trusted_lake_cache(
+                    root,
+                    root_dir=root_dir,
+                    revision=root_package["revision"],
+                    build_env=build_env,
+                    targets=targets or [],
+                    work=work,
+                    lake=lake,
+                    writable=writable,
+                    readable_paths=readable_paths,
+                    executable_paths=executable_paths,
+                    tools=tools,
+                )
+                build_readable = sorted({*readable_paths, work})
+            started = time.monotonic()
             sandboxed_run(
                 [str(lake), "build", *(targets or [])],
                 cwd=root_dir,
                 environment=build_env,
                 writable_directories=writable,
-                readable_paths=readable_paths,
+                readable_paths=build_readable,
                 executable_paths=executable_paths,
                 tools=tools,
                 timeout=EXECUTION_BUDGET_SECONDS,
             )
+            if repository in evidence:
+                evidence[repository]["build_seconds"] = round(time.monotonic() - started, 3)
         finally:
             if nested.is_dir():
                 shutil.rmtree(nested)
+            if cache_work is not None:
+                _remove_trusted_lake_cache_work(cache_work)
+        if repository in evidence:
+            # The cache directory is gone; nothing the restore wrote may point into it.
+            _validate_staged_build_tree(root_dir / ".lake" / "build", root_package["name"])
+    return evidence
 
 
 
@@ -6065,6 +6626,40 @@ def compile_canonical_challenge(
     return canonical_olean, dependencies, lean_paths
 
 
+def record_resource_exhaustion(
+    report: dict[str, Any], error: subprocess.TimeoutExpired | ResourceExhausted
+) -> None:
+    """Record a resource failure, offering a larger runner only for the submission's own work."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        bounded: VerificationError = ResourceExhausted(
+            "verification timed out outside the supervised workload; "
+            "report the workflow URL so Palomar can inspect it",
+        )
+    else:
+        bounded = error
+    if report.get("last_active_stage") in TRUSTED_DEPENDENCY_STAGES:
+        # Palomar's own dependency stages ran out, not the submission's build: a
+        # larger runner is not the remedy, and the submitter cannot act on it.
+        bounded = VerificationError(
+            f"{bounded} while Palomar prepared trusted dependency outputs "
+            f"(stage {report['last_active_stage']})",
+            code="palomar.trusted_dependency_resource_exhausted",
+            owner="palomar",
+            next_action=(
+                "Do not change the repository, and do not ask for a larger runner: "
+                "Palomar ran out of resources preparing the allowlisted dependencies "
+                "the project imports, which Palomar must fix. Report the workflow URL."
+            ),
+            retryable=True,
+        )
+    elif isinstance(bounded, ResourceExhausted) and bounded.kind in {"oom", "timeout"}:
+        # Only trusted cgroup telemetry or a supervisor deadline may
+        # authorize a larger runner. Candidate output is never a signal.
+        report["resource_failure"] = {"kind": bounded.kind}
+    report["errors"].append(str(bounded))
+    report_diagnostic(report, bounded, stage="resource-exhausted")
+
+
 def execute(args: argparse.Namespace) -> int:
     global _EXECUTION_DEADLINE, _RESOURCE_DISK_PATH, _RESOURCE_METRICS_PATH, _RESOURCE_PHASE
 
@@ -6161,7 +6756,7 @@ def execute(args: argparse.Namespace) -> int:
         for tool in (bwrap, metrics_wrapper, babysitter, delegate, verifier):
             if not tool.is_file():
                 raise VerificationError(f"missing verifier tool: {tool}")
-        env = os.environ.copy()
+        env = strip_trusted_lake_cache_environment(os.environ.copy())
         env.pop("LAKE_PKG_URL_MAP", None)
         env.update(
             {
@@ -6463,7 +7058,7 @@ def execute(args: argparse.Namespace) -> int:
         required_imports = (
             None if dependency_imports is None else candidate_imports | dependency_imports
         )
-        build_allowlisted_roots(
+        report["trusted_root_caches"] = build_allowlisted_roots(
             source,
             checkout=checkout,
             packages=packages,
@@ -6750,19 +7345,7 @@ def execute(args: argparse.Namespace) -> int:
         guarded_write()
         report["error_kind"] = "infrastructure/resource-exhausted"
         report["retryable"] = True
-        if isinstance(error, subprocess.TimeoutExpired):
-            bounded = ResourceExhausted(
-                "verification timed out outside the supervised workload; "
-                "report the workflow URL so Palomar can inspect it",
-            )
-        else:
-            bounded = error
-        if bounded.kind in {"oom", "timeout"}:
-            # Only trusted cgroup telemetry or a supervisor deadline may
-            # authorize a larger runner. Candidate output is never a signal.
-            report["resource_failure"] = {"kind": bounded.kind}
-        report["errors"].append(str(bounded))
-        report_diagnostic(report, bounded, stage="resource-exhausted")
+        record_resource_exhaustion(report, error)
         guarded_write()
     except Exception as error:  # noqa: BLE001 -- all verifier failures become a bounded report
         submitter_failure = (
