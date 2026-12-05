@@ -534,11 +534,14 @@ since been replaced. Read it for the evidence, not for the current shape.
 ## Reporting a vulnerability
 
 Please report suspected sandbox escapes, statement/provenance bypasses, verdict
-forgeries, credential exposure, or other security weaknesses privately to
-`kim@lean-fro.org` with the subject `[Palomar security]`. Do not open a public
-GitHub issue containing exploit details.
+forgeries, credential exposure, or other security weaknesses privately. To
+start, post in the
+[#Palomar channel on the Lean Zulip](https://leanprover.zulipchat.com/#narrow/channel/621638-Palomar)
+that you have a security report, with no details of the weakness. A maintainer
+will follow up by Zulip direct message, and the report itself goes there. Do
+not post exploit details in the channel or in a public GitHub issue.
 
-When possible, include:
+When possible, include in the report:
 
 - the affected Palomar commit or workflow run;
 - the impact and the security property that fails;
