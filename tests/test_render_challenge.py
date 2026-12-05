@@ -3058,6 +3058,10 @@ class VersoBackportTests(unittest.TestCase):
         original = (
             "    let env ← importModules (extraImports.map ({module := ·}) ++ imports) {} "
             "(loadExts := true) (arts := importArts)\n"
+            "\ndef findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n"
+            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n"
+            "  return stx\n"
+            "where\n"
             "  identMatch (stx1 stx2 : Syntax) : Bool :=\n"
             "    normIdent stx1 == normIdent stx2\n"
         ).encode()
@@ -3085,7 +3089,25 @@ class VersoBackportTests(unittest.TestCase):
                 self.assertIn("stx1.getPos? == stx2.getPos? && stx1.getTailPos? == stx2.getTailPos?",
                               target.read_text())
                 self.assertNotIn("    normIdent stx1 == normIdent stx2\n", target.read_text())
-                self.assertEqual(evidence["fixes"], ["dotted-declaration-docstring-attribution"])
+                patched = target.read_text()
+                self.assertIn("\npartial def findDocstringDefs ", patched)
+                self.assertIn("  let (stx, defSites) ← (rewriteAttrComments stx).run defSites\n", patched)
+                self.assertIn("where\n  rewriteAttrComments (stx : Syntax) :", patched)
+                self.assertIn("\n  identMatch (stx1 stx2 : Syntax) : Bool :=\n    let stx1", patched)
+                self.assertEqual(
+                    evidence["fixes"],
+                    [
+                        "dotted-declaration-docstring-attribution",
+                        "attribute-defined-constant-docstring-attribution",
+                    ],
+                )
+                self.assertEqual(
+                    evidence["upstream_commits"],
+                    [
+                        "cb7dc84d54b69269254bf4390a2e53db49a0e26f",
+                        "2cf1199d3f0859536d6e656e30d754925804fb56",
+                    ],
+                )
                 self.assertEqual(evidence["after_sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
                 target.write_bytes(original)
                 manifest["packages"][0]["url"] = "https://github.com/attacker/verso"
@@ -3102,6 +3124,13 @@ class VersoBackportTests(unittest.TestCase):
                 with self.assertRaisesRegex(VerificationError, "identifier match is not unique"):
                     apply_verso_backports(root, root, revision)
             self.assertEqual(target.read_bytes(), without_match)
+            without_attribute_anchor = original.replace(b"  return stx\nwhere\n", b"")
+            target.write_bytes(without_attribute_anchor)
+            with mock.patch.dict("scripts.render_challenge.VERSO_MODULE_IMPORT_BACKPORT_SOURCES",
+                                 {revision: hashlib.sha256(without_attribute_anchor).hexdigest()}):
+                with self.assertRaisesRegex(VerificationError, "attribute docstring anchor is not unique"):
+                    apply_verso_backports(root, root, revision)
+            self.assertEqual(target.read_bytes(), without_attribute_anchor)
 
 
 class CallSignatureTests(unittest.TestCase):

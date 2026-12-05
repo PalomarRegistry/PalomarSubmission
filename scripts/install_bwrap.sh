@@ -6,7 +6,9 @@
 #
 # On kernels where unprivileged user namespaces are AppArmor-restricted (Ubuntu 24.04:
 # kernel.apparmor_restrict_unprivileged_userns=1) a profile naming this binary is loaded;
-# it grants nothing but the `userns` permission, and only to this path.
+# it grants nothing but the `userns` permission, and only to this path. Where that
+# profile is already in force the binary can create a user namespace and nothing
+# is loaded.
 set -euo pipefail
 
 BWRAP_VERSION="0.12.0"
@@ -40,7 +42,13 @@ tar -xJf "$work/bubblewrap.tar.xz" -C "$work"
 )
 install -m 0755 "$work/bubblewrap-${BWRAP_VERSION}/build/bwrap" "$PREFIX/bwrap"
 
-if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+# A host whose administrator already loaded that profile for this exact path
+# (ops/baif-runner, where the job user has no sudo) passes this probe as is.
+userns_works() {
+  "$PREFIX/bwrap" --unshare-user --unshare-pid --ro-bind / / true >/dev/null 2>&1
+}
+if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ] \
+    && ! userns_works; then
   if ! command -v apparmor_parser >/dev/null; then
     echo "install_bwrap: user namespaces are AppArmor-restricted and apparmor_parser is missing" >&2
     exit 1

@@ -28,7 +28,15 @@ NAMESPACE_FEATURE_LABEL = "namespace-features:container.privileged=true"
 # only. Its one label is the profile id, so no other profile or workflow label
 # can match it, and the profile names the vCPU count the instance must expose.
 AWS_PROVIDER = "aws-self-hosted"
-AWS_LABEL_RE = re.compile(r"^palomar-aws-[a-z0-9-]+-v\d+$")
+# An operator-provided runner on the BAIF machine, a host it shares with
+# another project's CI (ops/baif-runner). The same rules hold: one label, the
+# profile id, a CPU floor, and dispatch-only resolution. The workflows also skip
+# the steps that need root there (see the `provider` output).
+BAIF_PROVIDER = "baif-self-hosted"
+OPERATOR_LABELS = {
+    AWS_PROVIDER: re.compile(r"^palomar-aws-[a-z0-9-]+-v\d+$"),
+    BAIF_PROVIDER: re.compile(r"^palomar-baif-[a-z0-9-]+-v\d+$"),
+}
 CANONICAL_REPOSITORY = "PalomarRegistry/PalomarSubmission"
 CATALOGUE_LIMITS = {"minimum_host_memory_bytes", "job_timeout_minutes", "execution_budget_seconds"}
 
@@ -42,11 +50,11 @@ def _runner_is_approved(identifier: str, runner: Any) -> bool:
             and bool(NAMESPACE_LABEL_RE.fullmatch(str(runner["label"])))
             and runner["labels"] == [runner["label"], NAMESPACE_FEATURE_LABEL]
         )
-    if runner.get("provider") == AWS_PROVIDER:
+    if runner.get("provider") in OPERATOR_LABELS:
         return (
             set(runner) == {"provider", "label", "labels", "architecture", "minimum_cpus"}
             and runner["label"] == identifier
-            and bool(AWS_LABEL_RE.fullmatch(identifier))
+            and bool(OPERATOR_LABELS[runner["provider"]].fullmatch(identifier))
             and runner["labels"] == [identifier]
             and type(runner["minimum_cpus"]) is int
             and runner["minimum_cpus"] > 0
@@ -80,7 +88,8 @@ def load_catalogue() -> dict[str, Any]:
             raise VerificationProfileError(f"approved execution profile is malformed: {identifier}")
     if catalogue["default"] != HOSTED_PROFILE and catalogue["default"] not in catalogue["profiles"]:
         raise VerificationProfileError("approved execution profile catalogue default is not approved")
-    if catalogue["profiles"].get(catalogue["default"], {}).get("runner", {}).get("provider") == AWS_PROVIDER:
+    default_runner = catalogue["profiles"].get(catalogue["default"], {}).get("runner", {})
+    if default_runner.get("provider") in OPERATOR_LABELS:
         # Operator-launched capacity can never be what an omitted selection means.
         raise VerificationProfileError("an operator-launched profile cannot be the catalogue default")
     return catalogue
@@ -94,9 +103,9 @@ def require_operator_dispatch(profile: dict[str, Any], environment: Any = os.env
     recorded. A pull request, push, schedule or another repository's reusable
     call never resolves the label, even through a repository variable. A pull
     request that edits this check or names the label directly is stopped on
-    the runner itself by its job-started hook (ops/aws-runner).
+    the runner itself by its job-started hook (ops/aws-runner, ops/baif-runner).
     """
-    if profile["runner"]["provider"] != AWS_PROVIDER:
+    if profile["runner"]["provider"] not in OPERATOR_LABELS:
         return
     if (
         environment.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
@@ -239,7 +248,7 @@ def check_host(profile: dict[str, Any], disk_path: Path) -> dict[str, int | floa
             raise VerificationProfileError(
                 f"runner has {cpus} effective CPUs; Namespace profile requires {required_cpus}"
             )
-    elif runner["provider"] == AWS_PROVIDER and cpus < runner["minimum_cpus"]:
+    elif runner["provider"] in OPERATOR_LABELS and cpus < runner["minimum_cpus"]:
         raise VerificationProfileError(
             f"runner has {cpus} effective CPUs; profile requires {runner['minimum_cpus']}"
         )
@@ -279,6 +288,9 @@ def main() -> int:
         labels = runner.get("labels", [runner["label"]])
         outputs = {
             "labels": json.dumps(labels),
+            # Steps that need root on a disposable runner (freeing disk space)
+            # are skipped on a shared host by provider.
+            "provider": runner["provider"],
             "profile": profile["id"],
             "digest": profile_digest(profile),
             "timeout": str(profile["limits"]["job_timeout_minutes"]),
