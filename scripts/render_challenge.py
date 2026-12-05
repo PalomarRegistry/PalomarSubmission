@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT))
 
-from scripts import confidential_source  # noqa: E402
+from scripts import confidential_source, verso_toolchains  # noqa: E402
 from scripts.render_report import (  # noqa: E402
     AcceptedRenderPaths,
     PreparedRenderReport,
@@ -62,11 +62,9 @@ from scripts.verify_submission import (  # noqa: E402
     now,
     package_checkout,
     parse_lean_header,
-    parse_lean_version,
     promote_staged_lake_state,
     require_protected_paths,
     reset_trusted_lake_state,
-    resolve_release_commit,
     resolve_repository_path,
     run,
     sandboxed_run,
@@ -75,7 +73,6 @@ from scripts.verify_submission import (  # noqa: E402
     stage_trusted_closure,
     system_readable_paths,
     tool_snapshot,
-    toolchain_release_tag,
     tree_size,
     validate_staged_lake_promotions,
     validate_trusted_source_snapshots,
@@ -84,31 +81,10 @@ from scripts.verify_submission import (  # noqa: E402
 )
 from scripts.workflow_inputs import run_repository as checked_run_repository  # noqa: E402
 
-VERSO_REPOSITORY = "leanprover/verso"
-# Upstream verso#1043 landed after these releases. Authenticate each released
-# file before backporting its conditional module/server import level.
-VERSO_MODULE_IMPORT_BACKPORT_SOURCES = {
-    "01a09f320122475119588526857a07d218aef600":
-        "87f5acecca083d83edb8302bec588afacc47832459c5370323c813208530e608",
-    "304b8561790c50222551c937ce02928df0d5b445":
-        "87f5acecca083d83edb8302bec588afacc47832459c5370323c813208530e608",
-    "f7a4dc6867f8df27778b2b320763ec9e3b7be070":
-        "4cf5328851f57d3d9b13a00247f9857a7261b69f544a29851dcecf99fead8db1",
-}
-VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM = "cb7dc84d54b69269254bf4390a2e53db49a0e26f"
-# Lean elaborates `structure A.B` with a synthesized `declId B` spanning the
-# source `A.B`, which Verso's literate docstring heuristic compares structurally
-# and so misses; the structure's docstring then goes to its first documented
-# field, whose search document Verso's HTML index sees twice and rejects.
-VERSO_DOTTED_DECL_DOCSTRING_FIX = "dotted-declaration-docstring-attribution"
-# An attribute can define a further constant with its own docstring, as in
-# Mathlib's `@[to_additive Foo /-- ... -/] def bar`. The declaration modifiers
-# then hold `Foo`'s definition site and `bar`'s doc comment but not `bar`'s
-# declId, so Verso's literate heuristic gives both docstrings to `Foo` and its
-# HTML index rejects the second. Upstream verso#1089 fixes this after these
-# releases; backport its attribute pass.
-VERSO_ATTRIBUTE_DOCSTRING_FIX = "attribute-defined-constant-docstring-attribution"
-VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM = "2cf1199d3f0859536d6e656e30d754925804fb56"
+# Challenges render with Palomar's Verso fork, at the commit that
+# verso-toolchains.json pins for the submission's toolchain: the upstream
+# release plus the required fixes it predates. No other Verso is built.
+VERSO_REPOSITORY = verso_toolchains.FORK_REPOSITORY
 # Only CI workflow changes separate these immutable revisions. Preserve the
 # submitted revision because Mathlib's cache checks shared-dependency pins.
 SOURCE_IDENTICAL_PLAUSIBLE_REVISIONS = frozenset({
@@ -935,59 +911,17 @@ def append_render_failure(report: dict[str, Any], error: BaseException) -> None:
             report["status"] = "fail"
 
 
-def render_toolchain_tag(toolchain: str) -> str:
-    """Render accepted historical editions independently of today's intake floor.
-
-    Rendering does not admit or mechanically verify a submission. Registration
-    binds its result to the existing verified source and review; new intake
-    continues to use supported_toolchain and the current toolchains.json floor.
-    Lean 4.28 is the oldest renderer covered by the legacy compatibility path.
-    """
-    if parse_lean_version(toolchain, TOOLCHAIN_RE) < (4, 28, 0, 1, 0):
-        raise VerificationError(
-            f"Lean toolchain {toolchain} is older than the minimum historical renderer supports (v4.28.0)",
-            code="palomar.renderer_toolchain_unsupported",
-            owner="palomar",
-            next_action=(
-                "Palomar must arrange rendering for this historical edition; do not change its source."
-            ),
-        )
-    return toolchain_release_tag(toolchain)
-
-
 def toolchain_verso_commit(toolchain: str) -> str:
-    """The compatible Verso release for this toolchain, resolved to a commit.
+    """The pinned Verso fork commit for this toolchain.
 
-    Prefer an exact tag. Stable Lean patch releases may fall back to the
-    release line's patch-zero Verso tag, whose source is then rebuilt with the
-    submission's exact toolchain. Release candidates remain exact. The
-    resolved commit is what gets recorded, so no compatibility table or
-    mutable tag is part of the render report's provenance.
+    verso-toolchains.json is the only source: a toolchain it does not list is
+    refused as the submitter's to change, never rendered with an unpatched
+    upstream release. The pinned commit is what gets recorded, so no mutable
+    branch or tag is part of the render report's provenance.
     """
-    tag = render_toolchain_tag(toolchain)
-    try:
-        return resolve_release_commit(VERSO_REPOSITORY, tag)
-    except VerificationError as error:
-        if error.code != "palomar.toolchain_release_missing":
-            raise
-        match = TOOLCHAIN_RE.fullmatch(toolchain.strip())
-        if match is None or match.group("rc") is not None or int(match.group("patch")) == 0:
-            raise
-        release_line_tag = f"v{match.group('major')}.{match.group('minor')}.0"
-        try:
-            return resolve_release_commit(VERSO_REPOSITORY, release_line_tag)
-        except VerificationError as fallback_error:
-            if fallback_error.code != "palomar.toolchain_release_missing":
-                raise
-            raise VerificationError(
-                f"{VERSO_REPOSITORY} has published neither {tag} nor "
-                f"{release_line_tag} for this Lean release line",
-                code="palomar.toolchain_release_missing",
-                owner="palomar",
-                next_action=(
-                    "Do not change the repository. Palomar must add support for this Lean release."
-                ),
-            ) from None
+    if TOOLCHAIN_RE.fullmatch(toolchain.strip()) is None:
+        raise VerificationError(f"unsupported Lean toolchain: {toolchain!r}", code="toolchain.invalid")
+    return verso_toolchains.render_entry(toolchain)["commit"]
 
 
 def compatible_verso_toolchain(source_toolchain: str, verso_toolchain: str) -> bool:
@@ -1697,101 +1631,6 @@ def prepare_workspace(
         challenge_module=challenge_module,
         excluded_proof_packages=excluded_proof_packages,
     )
-
-
-# The verso#1089 attribute pass, as (before, after) edits of the released
-# `findDocstringDefs`. The recursive helper needs `partial`.
-VERSO_ATTRIBUTE_DOCSTRING_EDITS: tuple[tuple[bytes, bytes], ...] = tuple(
-    (before.encode(), after.encode())
-    for before, after in (
-        (
-            "\ndef findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
-            "\npartial def findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
-        ),
-        (
-            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n",
-            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n"
-            "  let (stx, defSites) ← (rewriteAttrComments stx).run defSites\n",
-        ),
-        (
-            "  return stx\nwhere\n  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
-            "  return stx\nwhere\n"
-            "  rewriteAttrComments (stx : Syntax) : StateT (List (Name × Syntax)) TermElabM Syntax := do\n"
-            "    let .node info kind args := stx | return stx\n"
-            "    let new := Syntax.node info kind (← args.mapM rewriteAttrComments)\n"
-            "    if kind != ``Lean.Parser.Term.attrInstance then return new\n"
-            "    let some range := stx.getRange? | return new\n"
-            "    let inside := (← get).filter fun (_, site) =>\n"
-            "      site.getRange?.map (range.includes · true true) |>.getD false\n"
-            "    let [x] := inside.map (·.1) |>.eraseDups | return new\n"
-            "    modify (·.filter (·.1 != x))\n"
-            "    new.replaceM fun s => do\n"
-            "      if s.isOfKind ``docComment then some <$> rewriteComment x s else pure none\n"
-            "\n"
-            "  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
-        ),
-    )
-)
-
-
-def apply_verso_backports(
-    project: Path, checkout: Path, revision: str
-) -> dict[str, Any] | None:
-    """Patch authenticated Verso releases: upstream's module/server import fix,
-    docstring attribution for declarations with dotted names, and upstream's
-    docstring attribution for constants that attributes define."""
-    expected_source = VERSO_MODULE_IMPORT_BACKPORT_SOURCES.get(revision)
-    if expected_source is None:
-        return None
-    package = next(item for item in manifest_packages(project) if item["name"] == "verso")
-    if package["revision"] != revision or github_repository(package["url"]) != VERSO_REPOSITORY:
-        raise VerificationError("Verso backport package identity does not match the selected release")
-    package_dir = package_checkout(project, package, checkout=checkout)
-    relative = PurePosixPath("src/verso-literate/VersoLiterateMain.lean")
-    source = resolve_repository_path(package_dir, relative, "Verso backport source", kind="file")
-    original = source.read_bytes()
-    if hashlib.sha256(original).hexdigest() != expected_source:
-        raise VerificationError("Verso backport source differs from the authenticated release")
-    before = (
-        "    let env ← importModules (extraImports.map ({module := ·}) ++ imports) {} "
-        "(loadExts := true) (arts := importArts)\n"
-    ).encode()
-    after = (
-        "    let level := if HeaderSyntax.isModule headerStx then .server else .private\n"
-        "    let env ← importModules (extraImports.map ({module := ·}) ++ imports) {} "
-        "(loadExts := true) (level := level) (arts := importArts)\n"
-    ).encode()
-    if original.count(before) != 1:
-        raise VerificationError("Verso backport import call is not unique")
-    match_before = (
-        b"  identMatch (stx1 stx2 : Syntax) : Bool :=\n"
-        b"    normIdent stx1 == normIdent stx2\n"
-    )
-    match_after = (
-        b"  identMatch (stx1 stx2 : Syntax) : Bool :=\n"
-        b"    let stx1 := normIdent stx1\n"
-        b"    let stx2 := normIdent stx2\n"
-        b"    stx1 == stx2 || (stx1.getPos?.isSome && stx1.getPos? == stx2.getPos? "
-        b"&& stx1.getTailPos? == stx2.getTailPos?)\n"
-    )
-    if original.count(match_before) != 1:
-        raise VerificationError("Verso backport identifier match is not unique")
-    patched = original.replace(before, after).replace(match_before, match_after)
-    for attribute_before, attribute_after in VERSO_ATTRIBUTE_DOCSTRING_EDITS:
-        if patched.count(attribute_before) != 1:
-            raise VerificationError("Verso backport attribute docstring anchor is not unique")
-        patched = patched.replace(attribute_before, attribute_after)
-    replace_workspace_file(source, patched)
-    return {
-        "upstream_commits": [
-            VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM,
-            VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM,
-        ],
-        "fixes": [VERSO_DOTTED_DECL_DOCSTRING_FIX, VERSO_ATTRIBUTE_DOCSTRING_FIX],
-        "path": relative.as_posix(),
-        "before_sha256": expected_source,
-        "after_sha256": hashlib.sha256(patched).hexdigest(),
-    }
 
 
 def tree_bytes(root: Path, *, stop_after: int | None = None) -> int:
@@ -3287,6 +3126,15 @@ def execute(args: argparse.Namespace) -> int:
             raise VerificationError(
                 "bubblewrap source tag does not match the release scripts/install_bwrap.sh builds"
             )
+        # The prepared report names the Verso to build; it must still be the
+        # commit verso-toolchains.json pins for this toolchain.
+        if prepared.verso_commit != toolchain_verso_commit(prepared.lean_toolchain):
+            raise VerificationError(
+                "prepared Verso commit is not the one verso-toolchains.json pins",
+                code="palomar.renderer_toolchain_mismatch",
+                owner="palomar",
+                next_action="Do not change the repository. Palomar must prepare the render again.",
+            )
         source = work / "source"
         challenge_relative = normalized_repository_path(
             prepared.source.paths.challenge_path,
@@ -3347,11 +3195,6 @@ def execute(args: argparse.Namespace) -> int:
         writable_directories = materialize_packages(
             workspace, checkout=workspace_checkout, base_env=env
         )
-        verso_backport = apply_verso_backports(
-            workspace, workspace_checkout, prepared.verso_commit
-        )
-        if verso_backport is not None:
-            report["verso_backport"] = verso_backport
         readable_paths = [workspace_checkout.resolve()]
         sandbox_home = workspace / ".lake" / "config" / "home"
         sandbox_tmp = workspace / ".lake" / "config" / "tmp"

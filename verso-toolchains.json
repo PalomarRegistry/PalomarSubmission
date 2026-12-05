@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "repository": "PalomarRegistry/verso",
+  "upstream_repository": "leanprover/verso",
+  "required_fixes": [
+    {
+      "commit": "cb7dc84d54b69269254bf4390a2e53db49a0e26f",
+      "pull_request": 1043,
+      "summary": "import a Challenge module's imports at the server level"
+    },
+    {
+      "commit": "c972ba0d2869af8498224497e7fd352ca2d6eae6",
+      "pull_request": 1071,
+      "summary": "keep the docstrings of structures with dotted names"
+    },
+    {
+      "commit": "2cf1199d3f0859536d6e656e30d754925804fb56",
+      "pull_request": 1089,
+      "summary": "keep declaration docstrings when an attribute defines a constant"
+    }
+  ],
+  "toolchains": {
+    "v4.35.0": {
+      "branch": "palomar/v4.35.0",
+      "base_tag": "v4.35.0",
+      "base_commit": "304b8561790c50222551c937ce02928df0d5b445",
+      "commit": "5136a4b205444dd987fe9fd45706b95b81feeaac"
+    },
+    "v4.36.0": {
+      "branch": "palomar/v4.36.0",
+      "base_tag": "v4.36.0",
+      "base_commit": "6674cf83c82a2c260bf5827d44e58f26568f7cbe",
+      "commit": "6674cf83c82a2c260bf5827d44e58f26568f7cbe"
+    },
+    "v4.37.0-rc1": {
+      "branch": "palomar/v4.37.0-rc1",
+      "base_tag": "v4.37.0-rc1",
+      "base_commit": "c0fce8ca212d6a33d010c3be09bec07dfa3b9ed4",
+      "commit": "c0fce8ca212d6a33d010c3be09bec07dfa3b9ed4"
+    },
+    "v4.37.0-rc2": {
+      "branch": "palomar/v4.37.0-rc2",
+      "base_tag": "v4.37.0-rc2",
+      "base_commit": "822fb5789080d95bd20302e90cea438d1c2af396",
+      "commit": "822fb5789080d95bd20302e90cea438d1c2af396"
+    }
+  }
+}
