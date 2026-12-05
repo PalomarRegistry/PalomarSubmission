@@ -263,6 +263,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - profile: palomar-namespace-8x16-v1
+            label: nscloud-ubuntu-24.04-amd64-8x16-with-features
           - profile: palomar-namespace-16x32-v1
             label: nscloud-ubuntu-24.04-amd64-16x32-with-features
           - profile: palomar-namespace-32x64-v1

@@ -81,6 +81,32 @@ class VerificationProfileTests(unittest.TestCase):
         self.assertEqual(values["render_timeout"], "360")
         self.assertEqual(values["budget"], "19800")
 
+    def test_renders_inheriting_the_default_profile_run_on_the_8x16_runner(self):
+        def resolve(profile):
+            with tempfile.TemporaryDirectory() as raw:
+                output = Path(raw) / "out"
+                subprocess.run(
+                    [sys.executable, "scripts/verification_profile.py", "--resolve",
+                     "--render", "--profile", profile],
+                    check=True, env={**os.environ, "GITHUB_OUTPUT": str(output)},
+                )
+                return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        values = resolve("palomar-namespace-16x32-v1")
+        self.assertEqual(json.loads(values["labels"])[0],
+                         "nscloud-ubuntu-24.04-amd64-8x16-with-features")
+        # The request still names the inherited profile, and its timeout holds.
+        self.assertEqual(values["profile"], "palomar-namespace-16x32-v1")
+        self.assertEqual(values["render_timeout"], "360")
+        larger = resolve("palomar-namespace-32x64-v1")
+        self.assertEqual(json.loads(larger["labels"])[0],
+                         "nscloud-ubuntu-24.04-amd64-32x64-with-features")
+        hosted = resolve("palomar-standard-v1")
+        self.assertEqual(hosted["profile"], "palomar-standard-v1")
+        workflow = Path(".github/workflows/render-challenge.yml").read_text()
+        self.assertIn("scripts/verification_profile.py --resolve --render", workflow)
+        self.assertNotIn("--render", Path(".github/workflows/submission.yml").read_text())
+
     def test_aws_profile_is_operator_launched_large_memory_capacity(self):
         profile = load_profile("palomar-aws-r7i-16xlarge-v1")
         runner = profile["runner"]
@@ -287,12 +313,24 @@ class VerificationProfileTests(unittest.TestCase):
             "unknown provider": {**good, "profiles": {"palomar-namespace-16x32-v1": {
                 **namespace, "runner": {**namespace["runner"], "provider": "self-hosted"},
             }}},
+            "render to operator capacity": {**good, "render": {
+                "palomar-namespace-16x32-v1": "palomar-aws-r7i-16xlarge-v1",
+            }},
+            "render to an unknown profile": {**good, "render": {
+                "palomar-namespace-16x32-v1": "palomar-namespace-4x8-v1",
+            }},
+            "render from the hosted profile": {**good, "render": {
+                "palomar-standard-v1": "palomar-namespace-8x16-v1",
+            }},
+            "render map is not an object": {**good, "render": ["palomar-namespace-8x16-v1"]},
+            "unknown top-level key": {**good, "renders": {}},
             "budget over timeout": {**good, "profiles": {"palomar-namespace-16x32-v1": {
                 **namespace,
                 "limits": {"minimum_host_memory_bytes": 1, "job_timeout_minutes": 1,
                            "execution_budget_seconds": 61},
             }}},
         }
+        load_catalogue()
         for name, catalogue in bad_cases.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as raw, \
                  mock.patch("scripts.verification_profile.CATALOGUE_PATH", Path(raw) / "c.json"):

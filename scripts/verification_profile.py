@@ -86,6 +86,21 @@ def load_catalogue() -> dict[str, Any]:
             or limits["execution_budget_seconds"] > limits["job_timeout_minutes"] * 60
         ):
             raise VerificationProfileError(f"approved execution profile is malformed: {identifier}")
+    # Rendering builds one Challenge file against an accepted source, under a
+    # fixed 12 GiB sandbox, whatever tier verification needed. This optional
+    # map moves it to a smaller Namespace runner; it names only Namespace
+    # profiles, so it can neither reach nor leave operator-launched capacity.
+    render = catalogue.get("render", {})
+    if set(catalogue) - {"schema_version", "default", "profiles", "render"} or not isinstance(render, dict):
+        raise VerificationProfileError("approved execution profile catalogue is malformed")
+    for source, target in render.items():
+        if not all(
+            catalogue["profiles"].get(name, {}).get("runner", {}).get("provider") == "namespace"
+            for name in (source, target)
+        ):
+            raise VerificationProfileError(
+                f"render runner mapping must name approved Namespace profiles: {source}"
+            )
     if catalogue["default"] != HOSTED_PROFILE and catalogue["default"] not in catalogue["profiles"]:
         raise VerificationProfileError("approved execution profile catalogue default is not approved")
     default_runner = catalogue["profiles"].get(catalogue["default"], {}).get("runner", {})
@@ -280,11 +295,21 @@ def main() -> int:
     parser.add_argument("--disk-path", type=Path)
     parser.add_argument("--profile", default=None)
     parser.add_argument("--resolve", action="store_true")
+    parser.add_argument(
+        "--render", action="store_true",
+        help="resolve the runner for a Challenge render inheriting this profile",
+    )
     args = parser.parse_args()
     profile = load_profile(args.profile)
     if args.resolve:
         require_operator_dispatch(profile)
         runner = profile["runner"]
+        if args.render:
+            # Only the runner changes. The timeout still follows the inherited
+            # profile, and the render request keeps naming that profile.
+            mapped = load_catalogue().get("render", {}).get(profile["id"])
+            if mapped is not None:
+                runner = load_profile(mapped)["runner"]
         labels = runner.get("labels", [runner["label"]])
         outputs = {
             "labels": json.dumps(labels),
