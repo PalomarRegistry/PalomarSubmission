@@ -5200,6 +5200,53 @@ class ModuleRootShadowingTests(unittest.TestCase):
                 "CKN",
             )
 
+    def test_a_solution_module_shadowed_by_a_dependency_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self.source(Path(directory), dependency_entries=("Solution.lean",))
+            packages = verifier.manifest_packages(source)
+            self.assertEqual(
+                verifier.shadowing_dependency("Solution", packages, source=source, checkout=source),
+                "CKN",
+            )
+            error = verifier.module_root_shadowed("Solution", "CKN", role="solution")
+            self.assertEqual(error.code, "solution.module_root_shadowed")
+            self.assertEqual(error.field, "comparator.solution_module")
+            self.assertEqual(error.owner, "submitter")
+            self.assertFalse(error.retryable)
+            self.assertIn("Solution module", str(error))
+            self.assertIn("Rename the Solution module", error.next_action)
+            self.assertIn("no dependency defines the same", error.next_action)
+
+    def test_the_challenge_refusal_keeps_its_code(self):
+        error = verifier.module_root_shadowed("Challenge", "CKN")
+        self.assertEqual(error.code, "challenge.module_root_shadowed")
+        self.assertEqual(error.field, "comparator.challenge_module")
+        self.assertIn("Rename the Challenge module", error.next_action)
+
+    def test_a_module_path_under_lake_is_refused(self):
+        report = {
+            "comparator": {"challenge_module": "Challenge", "solution_module": "Solution"},
+            "challenge": {"path": "Challenge.lean"},
+            "solution": {"path": ".lake/packages/MeanResidue/Solution.lean"},
+        }
+        with self.assertRaises(VerificationError) as caught:
+            verifier.reject_lake_module_paths(report)
+        self.assertEqual(caught.exception.code, "solution.module_under_lake")
+        self.assertEqual(caught.exception.owner, "submitter")
+        self.assertIn("Rename the Solution module", caught.exception.next_action)
+        report["challenge"]["path"] = "sub/.lake/packages/X/Challenge.lean"
+        report["solution"]["path"] = "Solution.lean"
+        with self.assertRaises(VerificationError) as caught:
+            verifier.reject_lake_module_paths(report)
+        self.assertEqual(caught.exception.code, "challenge.module_under_lake")
+
+    def test_committed_module_paths_pass(self):
+        verifier.reject_lake_module_paths({
+            "comparator": {"challenge_module": "Challenge", "solution_module": "Solution"},
+            "challenge": {"path": "lake/Challenge.lean"},
+            "solution": {"path": "proj/Solution.lean"},
+        })
+
     def test_an_unrelated_dependency_layout_is_not_a_shadow(self):
         with tempfile.TemporaryDirectory() as directory:
             source = self.source(Path(directory), dependency_entries=("CKN", "Comparators"))
