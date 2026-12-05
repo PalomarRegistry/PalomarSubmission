@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.checker_updates import bundled_checkers, materialize_checkers
 from scripts.render_challenge import CORE_NOTATION_AUDIT_SOURCE
 from scripts.render_challenge import executable_paths as renderer_executable_paths
 from scripts.verify_submission import (
@@ -358,6 +359,13 @@ supportInterpreter = true
             bwrap = Path(os.environ["PALOMAR_BWRAP"]).resolve(strict=True)
             bundled = toolchain_tools(lean_prefix)
             kernels = protected_kernels(bundled)
+            # The toolchain's second-kernel checkers, or the pinned release's
+            # for a toolchain older than it, exactly as a submission gets them.
+            checkers, _ = materialize_checkers(
+                os.environ.get("PALOMAR_TEST_TOOLCHAIN", "leanprover/lean4:v4.35.0-rc2"),
+                {**bundled_checkers(lean_prefix), "con-ron": bundled["con-ron"]},
+                work / "checkers",
+            )
             primitives = primitive_targets(lean_prefix)
             python = Path(sys.executable).resolve(strict=True)
             executable_paths = [lean_prefix, python.parent.parent, bwrap]
@@ -370,7 +378,7 @@ supportInterpreter = true
                 "PATH": f"{lean_prefix / 'bin'}:{os.environ['PATH']}",
                 "LEAN_ABORT_ON_PANIC": "1",
             }
-            tools = tool_snapshot([*bundled.values(), bwrap])
+            tools = tool_snapshot([*bundled.values(), *checkers.values(), bwrap])
             comparator_preflight(
                 work,
                 lean=lean,
@@ -379,6 +387,8 @@ supportInterpreter = true
                 lean_prefix=lean_prefix,
                 bwrap=bwrap,
                 kernels=kernels,
+                checkers=checkers,
+                nanoda_binary=bundled["nanoda_bin"],
                 primitives=primitives,
                 environment=environment,
                 executable_paths=executable_paths,

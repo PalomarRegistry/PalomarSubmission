@@ -14,7 +14,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT))
 
-from scripts.checker_updates import materialize_checker, verify_release_commits  # noqa: E402
+from scripts.checker_updates import (  # noqa: E402
+    bundled_checkers,
+    materialize_checkers,
+    verify_release_commits,
+)
 from scripts.verification_errors import VerificationError  # noqa: E402
 from scripts.verify_submission import (  # noqa: E402
     EXECUTION_BUDGET_SECONDS,
@@ -42,7 +46,7 @@ from scripts.verify_submission import (  # noqa: E402
     protected_kernels,
     protected_lean_path,
     reject_untrusted_package_artifacts,
-    replay_con_ron,
+    replay_checker,
     require_protected_paths,
     resolve_release_commit,
     run,
@@ -94,11 +98,14 @@ def main() -> int:
     touch = Path(touch_command).absolute()
     bundled = toolchain_tools(lean_prefix)
     verify_release_commits(resolve_release_commit)
-    bundled["con-ron"], checker_provenance = materialize_checker(
-        (source / "lean-toolchain").read_text().strip(), bundled["con-ron"], work / "trusted-checker-update"
+    checkers, checker_provenance = materialize_checkers(
+        (source / "lean-toolchain").read_text().strip(),
+        {**bundled_checkers(lean_prefix), "con-ron": bundled["con-ron"]},
+        work / "trusted-checker-update",
     )
+    bundled["con-ron"] = checkers["con-ron"]
     leanexport = bundled["leanexport"]
-    kernels = {name: argv for name, argv in protected_kernels(bundled).items() if name != "con-ron"}
+    kernels = protected_kernels(bundled)
     primitives = primitive_targets(lean_prefix)
 
     writable_directories = materialize_packages(
@@ -187,7 +194,8 @@ def main() -> int:
         lean_prefix=lean_prefix,
         bwrap=bwrap,
         kernels=kernels,
-        con_ron_binary=bundled["con-ron"],
+        checkers=checkers,
+        nanoda_binary=bundled["nanoda_bin"],
         primitives=primitives,
         environment=environment,
         executable_paths=executable_paths,
@@ -443,13 +451,14 @@ def main() -> int:
     verdict = comparator_verdict(comparison.returncode, log)
     if verdict is not None or "Your solution is okay!" not in log:
         raise VerificationError(f"cold-build lake comparator integration failed: {log[-4000:]}")
-    replay = replay_con_ron(
-        binary=bundled["con-ron"], solution_export=exports / "solution.export",
-        scratch=work / "con-ron", lean_prefix=lean_prefix,
-        environment=environment, tools=tools, timeout=1800,
-    )
-    if replay["status"] != "accepted":
-        raise VerificationError(f"cold-build con-ron control was not accepted: {replay['detail']}")
+    for name in ("con-ron", "con-leche"):
+        replay = replay_checker(
+            name, binary=checkers[name], solution_export=exports / "solution.export",
+            scratch=work / name, lean_prefix=lean_prefix,
+            environment=environment, tools=tools, timeout=1800,
+        )
+        if replay["status"] != "accepted":
+            raise VerificationError(f"cold-build {name} control was not accepted: {replay['detail']}")
 
     print(
         json.dumps(
@@ -461,7 +470,9 @@ def main() -> int:
                 "project_dependencies": len(packages),
                 "comparator": "pass",
                 "con_ron": "accepted",
-                "con_ron_checker": checker_provenance,
+                "con_leche": "accepted",
+                "con_ron_checker": checker_provenance["con-ron"],
+                "con_leche_checker": checker_provenance["con-leche"],
             },
             indent=2,
         )
