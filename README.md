@@ -22,10 +22,14 @@ Verso sources. The complete source digest is checked before applying the
 conditional server/private import-level fix. The same authenticated source also
 gets a Palomar fix to docstring attribution: Verso missed the definition site of a
 structure or class with a dotted name (such as `structure A.B`), gave its docstring
-to the first documented field, and then failed with `Duplicate document ID`. Render
-reports record the upstream fix, the Palomar `fixes`, and before/after source
-digests in `verso_backport`; `verso_commit` identifies the unpatched release, and
-`renderer_commit` identifies the backport implementation.
+to the first documented field, and then failed with `Duplicate document ID`. It also
+gets the docstring attribution fix of [Verso #1089](https://github.com/leanprover/verso/pull/1089):
+when an attribute defines a further constant with its own docstring, as Mathlib's
+`@[to_additive Foo /-- ... -/]` does, Verso gave the declaration's docstring to that
+constant too and failed the same way. Render reports record the upstream commits,
+the `fixes`, and before/after source digests in `verso_backport`; `verso_commit`
+identifies the unpatched release, and `renderer_commit` identifies the backport
+implementation.
 
 [**Submit a Lean-verified result →**](https://submit.palomar-registry.org)
 
@@ -84,6 +88,11 @@ is an ephemeral EC2 instance launched for one job with
 [`ops/aws-runner`](ops/aws-runner/README.md); it is never the default, never an
 automatic retry, and not selectable by a submitter or a reusable caller.
 [`SECURITY.md`](SECURITY.md) describes how it is kept to operator dispatches.
+The operator-only `palomar-baif-c8a-48xlarge-v1` profile serves the same
+projects on the BAIF machine, a 192 CPU / 384 GiB host shared with another
+project's CI: all 192 CPUs unpinned and a 200 GiB memory ceiling, with the same
+job and budget. A Technical Maintainer spools a one-job runner for it with
+[`ops/baif-runner`](ops/baif-runner/README.md).
 
 The profile is workflow/report metadata, not a field in `comparator.json`.
 It records the existing 95%/98% memory pressure/ceiling policy and the

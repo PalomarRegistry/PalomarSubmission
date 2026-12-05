@@ -101,6 +101,14 @@ VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM = "cb7dc84d54b69269254bf4390a2e53db49a0e26
 # and so misses; the structure's docstring then goes to its first documented
 # field, whose search document Verso's HTML index sees twice and rejects.
 VERSO_DOTTED_DECL_DOCSTRING_FIX = "dotted-declaration-docstring-attribution"
+# An attribute can define a further constant with its own docstring, as in
+# Mathlib's `@[to_additive Foo /-- ... -/] def bar`. The declaration modifiers
+# then hold `Foo`'s definition site and `bar`'s doc comment but not `bar`'s
+# declId, so Verso's literate heuristic gives both docstrings to `Foo` and its
+# HTML index rejects the second. Upstream verso#1089 fixes this after these
+# releases; backport its attribute pass.
+VERSO_ATTRIBUTE_DOCSTRING_FIX = "attribute-defined-constant-docstring-attribution"
+VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM = "2cf1199d3f0859536d6e656e30d754925804fb56"
 # Only CI workflow changes separate these immutable revisions. Preserve the
 # submitted revision because Mathlib's cache checks shared-dependency pins.
 SOURCE_IDENTICAL_PLAUSIBLE_REVISIONS = frozenset({
@@ -1503,11 +1511,47 @@ def prepare_workspace(
     )
 
 
+# The verso#1089 attribute pass, as (before, after) edits of the released
+# `findDocstringDefs`. The recursive helper needs `partial`.
+VERSO_ATTRIBUTE_DOCSTRING_EDITS: tuple[tuple[bytes, bytes], ...] = tuple(
+    (before.encode(), after.encode())
+    for before, after in (
+        (
+            "\ndef findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
+            "\npartial def findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
+        ),
+        (
+            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n",
+            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n"
+            "  let (stx, defSites) ← (rewriteAttrComments stx).run defSites\n",
+        ),
+        (
+            "  return stx\nwhere\n  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
+            "  return stx\nwhere\n"
+            "  rewriteAttrComments (stx : Syntax) : StateT (List (Name × Syntax)) TermElabM Syntax := do\n"
+            "    let .node info kind args := stx | return stx\n"
+            "    let new := Syntax.node info kind (← args.mapM rewriteAttrComments)\n"
+            "    if kind != ``Lean.Parser.Term.attrInstance then return new\n"
+            "    let some range := stx.getRange? | return new\n"
+            "    let inside := (← get).filter fun (_, site) =>\n"
+            "      site.getRange?.map (range.includes · true true) |>.getD false\n"
+            "    let [x] := inside.map (·.1) |>.eraseDups | return new\n"
+            "    modify (·.filter (·.1 != x))\n"
+            "    new.replaceM fun s => do\n"
+            "      if s.isOfKind ``docComment then some <$> rewriteComment x s else pure none\n"
+            "\n"
+            "  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
+        ),
+    )
+)
+
+
 def apply_verso_backports(
     project: Path, checkout: Path, revision: str
 ) -> dict[str, Any] | None:
     """Patch authenticated Verso releases: upstream's module/server import fix,
-    and docstring attribution for declarations with dotted names."""
+    docstring attribution for declarations with dotted names, and upstream's
+    docstring attribution for constants that attributes define."""
     expected_source = VERSO_MODULE_IMPORT_BACKPORT_SOURCES.get(revision)
     if expected_source is None:
         return None
@@ -1545,10 +1589,17 @@ def apply_verso_backports(
     if original.count(match_before) != 1:
         raise VerificationError("Verso backport identifier match is not unique")
     patched = original.replace(before, after).replace(match_before, match_after)
+    for attribute_before, attribute_after in VERSO_ATTRIBUTE_DOCSTRING_EDITS:
+        if patched.count(attribute_before) != 1:
+            raise VerificationError("Verso backport attribute docstring anchor is not unique")
+        patched = patched.replace(attribute_before, attribute_after)
     replace_workspace_file(source, patched)
     return {
-        "upstream_commit": VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM,
-        "fixes": [VERSO_DOTTED_DECL_DOCSTRING_FIX],
+        "upstream_commits": [
+            VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM,
+            VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM,
+        ],
+        "fixes": [VERSO_DOTTED_DECL_DOCSTRING_FIX, VERSO_ATTRIBUTE_DOCSTRING_FIX],
         "path": relative.as_posix(),
         "before_sha256": expected_source,
         "after_sha256": hashlib.sha256(patched).hexdigest(),
