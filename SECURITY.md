@@ -534,12 +534,13 @@ since been replaced. Read it for the evidence, not for the current shape.
 ## Reporting a vulnerability
 
 Please report suspected sandbox escapes, statement/provenance bypasses, verdict
-forgeries, credential exposure, or other security weaknesses privately. To
-start, post in the
-[#Palomar channel on the Lean Zulip](https://leanprover.zulipchat.com/#narrow/channel/621638-Palomar)
-that you have a security report, with no details of the weakness. A maintainer
-will follow up by Zulip direct message, and the report itself goes there. Do
-not post exploit details in the channel or in a public GitHub issue.
+forgeries, credential exposure, or other security weaknesses privately, using
+GitHub's private vulnerability reporting:
+<https://github.com/PalomarRegistry/PalomarSubmission/security/advisories/new>
+(the "Report a vulnerability" button on this repository's Security tab). Every
+public PalomarRegistry repository accepts private reports the same way, so use
+the repository closest to the problem. Do not post exploit details in a public
+issue or on Zulip.
 
 When possible, include in the report:
 
