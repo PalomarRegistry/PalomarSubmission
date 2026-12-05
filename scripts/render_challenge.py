@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT))
 
-from scripts import confidential_source  # noqa: E402
+from scripts import confidential_source, verso_toolchains  # noqa: E402
 from scripts.render_report import (  # noqa: E402
     AcceptedRenderPaths,
     PreparedRenderReport,
@@ -84,31 +84,21 @@ from scripts.verify_submission import (  # noqa: E402
 )
 from scripts.workflow_inputs import run_repository as checked_run_repository  # noqa: E402
 
-VERSO_REPOSITORY = "leanprover/verso"
-# Upstream verso#1043 landed after these releases. Authenticate each released
-# file before backporting its conditional module/server import level.
-VERSO_MODULE_IMPORT_BACKPORT_SOURCES = {
-    "01a09f320122475119588526857a07d218aef600":
-        "87f5acecca083d83edb8302bec588afacc47832459c5370323c813208530e608",
-    "304b8561790c50222551c937ce02928df0d5b445":
-        "87f5acecca083d83edb8302bec588afacc47832459c5370323c813208530e608",
-    "f7a4dc6867f8df27778b2b320763ec9e3b7be070":
-        "4cf5328851f57d3d9b13a00247f9857a7261b69f544a29851dcecf99fead8db1",
-}
-VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM = "cb7dc84d54b69269254bf4390a2e53db49a0e26f"
-# Lean elaborates `structure A.B` with a synthesized `declId B` spanning the
-# source `A.B`, which Verso's literate docstring heuristic compares structurally
-# and so misses; the structure's docstring then goes to its first documented
-# field, whose search document Verso's HTML index sees twice and rejects.
-VERSO_DOTTED_DECL_DOCSTRING_FIX = "dotted-declaration-docstring-attribution"
-# An attribute can define a further constant with its own docstring, as in
-# Mathlib's `@[to_additive Foo /-- ... -/] def bar`. The declaration modifiers
-# then hold `Foo`'s definition site and `bar`'s doc comment but not `bar`'s
-# declId, so Verso's literate heuristic gives both docstrings to `Foo` and its
-# HTML index rejects the second. Upstream verso#1089 fixes this after these
-# releases; backport its attribute pass.
-VERSO_ATTRIBUTE_DOCSTRING_FIX = "attribute-defined-constant-docstring-attribution"
-VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM = "2cf1199d3f0859536d6e656e30d754925804fb56"
+# A toolchain that verso-toolchains.json lists renders with Palomar's Verso
+# fork at the pinned commit: the upstream release plus the required fixes it
+# has. Any other toolchain renders with the plain upstream Verso release, on a
+# best-effort basis.
+UPSTREAM_VERSO_REPOSITORY = verso_toolchains.UPSTREAM_REPOSITORY
+# Output that names a Verso bug a required fix addresses. On a toolchain
+# outside the window, Palomar does not guarantee the fix, so a render that
+# stops with one of these is the submitter's to move to a supported version.
+KNOWN_VERSO_BUG_SIGNATURES = (
+    (
+        "missing data file for module",
+        "verso#1043: a Challenge module's imports are loaded at the wrong level",
+    ),
+    ("Duplicate document ID", "verso#1071 or verso#1089: a docstring is given to the wrong declaration"),
+)
 # Only CI workflow changes separate these immutable revisions. Preserve the
 # submitted revision because Mathlib's cache checks shared-dependency pins.
 SOURCE_IDENTICAL_PLAUSIBLE_REVISIONS = frozenset({
@@ -956,17 +946,25 @@ def render_toolchain_tag(toolchain: str) -> str:
 
 
 def toolchain_verso_commit(toolchain: str) -> str:
-    """The compatible Verso release for this toolchain, resolved to a commit.
+    """The Verso commit this toolchain renders with.
 
-    Prefer an exact tag. Stable Lean patch releases may fall back to the
-    release line's patch-zero Verso tag, whose source is then rebuilt with the
-    submission's exact toolchain. Release candidates remain exact. The
-    resolved commit is what gets recorded, so no compatibility table or
-    mutable tag is part of the render report's provenance.
+    A toolchain in verso-toolchains.json renders with its pinned Palomar fork
+    commit. Any other renders, on a best-effort basis, with the compatible
+    upstream Verso release: prefer an exact tag; a stable Lean patch release
+    may fall back to the release line's patch-zero Verso (its pinned fork
+    commit if it has one, else its upstream tag), whose source is then
+    rebuilt with the submission's exact toolchain; release candidates remain
+    exact. The resolved commit is what gets recorded, so no mutable
+    branch or tag is part of the render report's provenance.
     """
+    if TOOLCHAIN_RE.fullmatch(toolchain.strip()) is None:
+        raise VerificationError(f"unsupported Lean toolchain: {toolchain!r}", code="toolchain.invalid")
+    entry = verso_toolchains.pinned_entry(toolchain)
+    if entry is not None:
+        return entry["commit"]
     tag = render_toolchain_tag(toolchain)
     try:
-        return resolve_release_commit(VERSO_REPOSITORY, tag)
+        return resolve_release_commit(UPSTREAM_VERSO_REPOSITORY, tag)
     except VerificationError as error:
         if error.code != "palomar.toolchain_release_missing":
             raise
@@ -974,13 +972,17 @@ def toolchain_verso_commit(toolchain: str) -> str:
         if match is None or match.group("rc") is not None or int(match.group("patch")) == 0:
             raise
         release_line_tag = f"v{match.group('major')}.{match.group('minor')}.0"
+        # The release line's own fork branch, when it has one, keeps its fixes.
+        release_line = verso_toolchains.pinned_entry(f"leanprover/lean4:{release_line_tag}")
+        if release_line is not None:
+            return release_line["commit"]
         try:
-            return resolve_release_commit(VERSO_REPOSITORY, release_line_tag)
+            return resolve_release_commit(UPSTREAM_VERSO_REPOSITORY, release_line_tag)
         except VerificationError as fallback_error:
             if fallback_error.code != "palomar.toolchain_release_missing":
                 raise
             raise VerificationError(
-                f"{VERSO_REPOSITORY} has published neither {tag} nor "
+                f"{UPSTREAM_VERSO_REPOSITORY} has published neither {tag} nor "
                 f"{release_line_tag} for this Lean release line",
                 code="palomar.toolchain_release_missing",
                 owner="palomar",
@@ -988,6 +990,52 @@ def toolchain_verso_commit(toolchain: str) -> str:
                     "Do not change the repository. Palomar must add support for this Lean release."
                 ),
             ) from None
+
+
+def verso_repository(verso_commit: str) -> str:
+    """The repository holding a selected Verso commit: the fork for a pinned one."""
+    manifest = verso_toolchains.checked_manifest()
+    pinned = {entry["commit"] for entry in manifest["toolchains"].values()}
+    return verso_toolchains.FORK_REPOSITORY if verso_commit in pinned else UPSTREAM_VERSO_REPOSITORY
+
+
+def outside_window_verso_failure(toolchain: str, output: str) -> SubmitterRenderError | None:
+    """A known Verso bug on a toolchain whose fixes Palomar does not guarantee.
+
+    Palomar guarantees every required Verso fix only on the Lean versions in
+    the manifest's window. Elsewhere it renders with the plain upstream Verso
+    release, or with a kept fork branch that may lack newer fixes, and a
+    render that stops on a bug a required fix addresses will stop the same way
+    every time. That is the submitter's to resolve by moving to a supported
+    Lean version. Any other failure keeps its usual classification.
+    """
+    manifest = verso_toolchains.checked_manifest()
+    window = verso_toolchains.window_tags(manifest)
+    if verso_toolchains.toolchain_tag(toolchain) in window:
+        return None
+    bug = next((label for signature, label in KNOWN_VERSO_BUG_SIGNATURES if signature in output), None)
+    if bug is None:
+        return None
+    versions = ", ".join(window)
+    toolchain = toolchain.strip()
+    return SubmitterRenderError(
+        f"Verso stopped on a known bug that Lean {toolchain} has no fix for. "
+        f"Use a supported Lean version: {versions}",
+        code="toolchain.render_unsupported",
+        path="lean-toolchain",
+        detail=(
+            f"Rendering stopped on {bug}. Palomar renders each Challenge with a Verso built by "
+            "the submission's own Lean, and guarantees the fixes for known Verso bugs only on "
+            "the two most recent stable Lean releases, the most recent release candidate (unless "
+            "a stable release is as new), and the Lean versions of Mathlib master and Tau Ceti "
+            f"main. Lean {toolchain} renders on a best-effort basis without that guarantee."
+        ),
+        next_action=(
+            f"Update lean-toolchain to a supported Lean version ({versions}), update the "
+            "project's dependencies to match, commit the change, and make a new submission "
+            "using the new commit SHA."
+        ),
+    )
 
 
 def compatible_verso_toolchain(source_toolchain: str, verso_toolchain: str) -> bool:
@@ -1384,7 +1432,7 @@ def merge_renderer_manifest(
         add(package, inherited=True)
     add(
         {
-            "url": f"https://github.com/{VERSO_REPOSITORY}.git",
+            "url": f"https://github.com/{verso_repository(verso_commit)}.git",
             "type": "git",
             "subDir": None,
             "scope": "",
@@ -1431,7 +1479,7 @@ def trusted_lakefile(
     for package in [*direct, {
         "name": "verso",
         "type": "git",
-        "url": f"https://github.com/{VERSO_REPOSITORY}",
+        "url": f"https://github.com/{verso_repository(verso_commit)}",
         "rev": verso_commit,
     }]:
         if not isinstance(package, dict):
@@ -1601,7 +1649,7 @@ def prepare_workspace(
     )
     verso_probe = work / "verso-manifest"
     excluded_proof_packages: tuple[str, ...] = ()
-    clone_commit(f"https://github.com/{VERSO_REPOSITORY}", verso_commit, verso_probe)
+    clone_commit(f"https://github.com/{verso_repository(verso_commit)}", verso_commit, verso_probe)
     try:
         verso_toolchain = (verso_probe / "lean-toolchain").read_text(encoding="utf-8").strip()
         source_toolchain = source_toolchain_path.read_text(encoding="utf-8").strip()
@@ -1697,101 +1745,6 @@ def prepare_workspace(
         challenge_module=challenge_module,
         excluded_proof_packages=excluded_proof_packages,
     )
-
-
-# The verso#1089 attribute pass, as (before, after) edits of the released
-# `findDocstringDefs`. The recursive helper needs `partial`.
-VERSO_ATTRIBUTE_DOCSTRING_EDITS: tuple[tuple[bytes, bytes], ...] = tuple(
-    (before.encode(), after.encode())
-    for before, after in (
-        (
-            "\ndef findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
-            "\npartial def findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
-        ),
-        (
-            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n",
-            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n"
-            "  let (stx, defSites) ← (rewriteAttrComments stx).run defSites\n",
-        ),
-        (
-            "  return stx\nwhere\n  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
-            "  return stx\nwhere\n"
-            "  rewriteAttrComments (stx : Syntax) : StateT (List (Name × Syntax)) TermElabM Syntax := do\n"
-            "    let .node info kind args := stx | return stx\n"
-            "    let new := Syntax.node info kind (← args.mapM rewriteAttrComments)\n"
-            "    if kind != ``Lean.Parser.Term.attrInstance then return new\n"
-            "    let some range := stx.getRange? | return new\n"
-            "    let inside := (← get).filter fun (_, site) =>\n"
-            "      site.getRange?.map (range.includes · true true) |>.getD false\n"
-            "    let [x] := inside.map (·.1) |>.eraseDups | return new\n"
-            "    modify (·.filter (·.1 != x))\n"
-            "    new.replaceM fun s => do\n"
-            "      if s.isOfKind ``docComment then some <$> rewriteComment x s else pure none\n"
-            "\n"
-            "  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
-        ),
-    )
-)
-
-
-def apply_verso_backports(
-    project: Path, checkout: Path, revision: str
-) -> dict[str, Any] | None:
-    """Patch authenticated Verso releases: upstream's module/server import fix,
-    docstring attribution for declarations with dotted names, and upstream's
-    docstring attribution for constants that attributes define."""
-    expected_source = VERSO_MODULE_IMPORT_BACKPORT_SOURCES.get(revision)
-    if expected_source is None:
-        return None
-    package = next(item for item in manifest_packages(project) if item["name"] == "verso")
-    if package["revision"] != revision or github_repository(package["url"]) != VERSO_REPOSITORY:
-        raise VerificationError("Verso backport package identity does not match the selected release")
-    package_dir = package_checkout(project, package, checkout=checkout)
-    relative = PurePosixPath("src/verso-literate/VersoLiterateMain.lean")
-    source = resolve_repository_path(package_dir, relative, "Verso backport source", kind="file")
-    original = source.read_bytes()
-    if hashlib.sha256(original).hexdigest() != expected_source:
-        raise VerificationError("Verso backport source differs from the authenticated release")
-    before = (
-        "    let env ← importModules (extraImports.map ({module := ·}) ++ imports) {} "
-        "(loadExts := true) (arts := importArts)\n"
-    ).encode()
-    after = (
-        "    let level := if HeaderSyntax.isModule headerStx then .server else .private\n"
-        "    let env ← importModules (extraImports.map ({module := ·}) ++ imports) {} "
-        "(loadExts := true) (level := level) (arts := importArts)\n"
-    ).encode()
-    if original.count(before) != 1:
-        raise VerificationError("Verso backport import call is not unique")
-    match_before = (
-        b"  identMatch (stx1 stx2 : Syntax) : Bool :=\n"
-        b"    normIdent stx1 == normIdent stx2\n"
-    )
-    match_after = (
-        b"  identMatch (stx1 stx2 : Syntax) : Bool :=\n"
-        b"    let stx1 := normIdent stx1\n"
-        b"    let stx2 := normIdent stx2\n"
-        b"    stx1 == stx2 || (stx1.getPos?.isSome && stx1.getPos? == stx2.getPos? "
-        b"&& stx1.getTailPos? == stx2.getTailPos?)\n"
-    )
-    if original.count(match_before) != 1:
-        raise VerificationError("Verso backport identifier match is not unique")
-    patched = original.replace(before, after).replace(match_before, match_after)
-    for attribute_before, attribute_after in VERSO_ATTRIBUTE_DOCSTRING_EDITS:
-        if patched.count(attribute_before) != 1:
-            raise VerificationError("Verso backport attribute docstring anchor is not unique")
-        patched = patched.replace(attribute_before, attribute_after)
-    replace_workspace_file(source, patched)
-    return {
-        "upstream_commits": [
-            VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM,
-            VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM,
-        ],
-        "fixes": [VERSO_DOTTED_DECL_DOCSTRING_FIX, VERSO_ATTRIBUTE_DOCSTRING_FIX],
-        "path": relative.as_posix(),
-        "before_sha256": expected_source,
-        "after_sha256": hashlib.sha256(patched).hexdigest(),
-    }
 
 
 def tree_bytes(root: Path, *, stop_after: int | None = None) -> int:
@@ -3287,6 +3240,16 @@ def execute(args: argparse.Namespace) -> int:
             raise VerificationError(
                 "bubblewrap source tag does not match the release scripts/install_bwrap.sh builds"
             )
+        # The prepared report names the Verso to build; for a listed toolchain
+        # it must still be the commit verso-toolchains.json pins.
+        pinned = verso_toolchains.pinned_entry(prepared.lean_toolchain)
+        if pinned is not None and prepared.verso_commit != pinned["commit"]:
+            raise VerificationError(
+                "prepared Verso commit is not the one verso-toolchains.json pins",
+                code="palomar.renderer_toolchain_mismatch",
+                owner="palomar",
+                next_action="Do not change the repository. Palomar must prepare the render again.",
+            )
         source = work / "source"
         challenge_relative = normalized_repository_path(
             prepared.source.paths.challenge_path,
@@ -3347,11 +3310,6 @@ def execute(args: argparse.Namespace) -> int:
         writable_directories = materialize_packages(
             workspace, checkout=workspace_checkout, base_env=env
         )
-        verso_backport = apply_verso_backports(
-            workspace, workspace_checkout, prepared.verso_commit
-        )
-        if verso_backport is not None:
-            report["verso_backport"] = verso_backport
         readable_paths = [workspace_checkout.resolve()]
         sandbox_home = workspace / ".lake" / "config" / "home"
         sandbox_tmp = workspace / ".lake" / "config" / "tmp"
@@ -3469,7 +3427,9 @@ def execute(args: argparse.Namespace) -> int:
             check=False,
         )
         if literate.returncode:
-            raise literate_failure(literate)
+            raise outside_window_verso_failure(
+                prepared.lean_toolchain, literate.stdout + "\n" + literate.stderr
+            ) or literate_failure(literate)
         if tree_bytes(workspace / ".lake", stop_after=MAX_RENDER_WORK_BYTES) > MAX_RENDER_WORK_BYTES:
             raise VerificationError("render workspace exceeds the disk cap")
         validate_build_metadata_files(writable_files)
@@ -3530,14 +3490,15 @@ def execute(args: argparse.Namespace) -> int:
         raw_output.mkdir()
         report["stage"] = "verso-html"
         write_json(output, report)
-        sandboxed_run(
-            [
-                str(lake),
-                "exe",
-                "verso-html",
-                str(workspace / ".lake" / "build" / "literate"),
-                str(raw_output),
-            ],
+        html_command = [
+            str(lake),
+            "exe",
+            "verso-html",
+            str(workspace / ".lake" / "build" / "literate"),
+            str(raw_output),
+        ]
+        html_result = sandboxed_run(
+            html_command,
             cwd=workspace,
             environment=env,
             writable_directories=writable_directories,
@@ -3547,7 +3508,22 @@ def execute(args: argparse.Namespace) -> int:
             tools=tools,
             timeout=HTML_TIMEOUT_SECONDS,
             resource_properties=RESOURCE_PROPERTIES,
+            check=False,
         )
+        if html_result.returncode:
+            known_bug = outside_window_verso_failure(
+                prepared.lean_toolchain, html_result.stdout + "\n" + html_result.stderr
+            )
+            if known_bug is not None:
+                raise known_bug
+            detail = "\n".join(
+                f"{name}:\n{value.strip()[-3500:]}"
+                for name, value in (("stdout", html_result.stdout), ("stderr", html_result.stderr))
+                if value.strip()
+            )
+            raise VerificationError(
+                f"{' '.join(html_command[:3])} failed ({html_result.returncode}): {detail}"
+            )
 
         report["stage"] = "sanitize"
         write_json(output, report)

@@ -16,12 +16,14 @@ import unittest
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
+from scripts import verso_toolchains
 from scripts.render_challenge import (
     BUILD_TIMEOUT_SECONDS,
     MATHLIB_CACHE_BASE_URLS,
     RUNTIME_SANITIZER,
     VERSO_RUNTIME,
     PreparedMathlibCacheTool,
+    SubmitterRenderError,
     artifact_manifest,
     challenge_only_manifest,
     compatible_verso_toolchain,
@@ -33,6 +35,7 @@ from scripts.render_challenge import (
     hydrate_mathlib_cache,
     legacy_mathlib_leantar_version,
     merge_renderer_manifest,
+    outside_window_verso_failure,
     parsed_challenge_metadata,
     parser,
     prepare,
@@ -40,6 +43,7 @@ from scripts.render_challenge import (
     prepare_legacy_mathlib_cache_tool,
     prepare_workspace,
     proofwidgets_source_layout,
+    render_failure_diagnostic,
     sanitize_bundle,
     stage_legacy_proofwidgets_release,
     static_html_sanitize,
@@ -47,9 +51,10 @@ from scripts.render_challenge import (
     trusted_lakefile,
     validated_audit_declarations,
     verify_sandbox_confinement,
+    verso_repository,
     write_core_notation_audit_handoff,
 )
-from scripts.render_report import AcceptedRenderPaths
+from scripts.render_report import AcceptedRenderPaths, PreparedRenderReport, RenderSource
 from scripts.render_styles import RENDER_STYLES, SURFACE_STYLES
 from scripts.verification_errors import VerificationError
 
@@ -1641,7 +1646,7 @@ end Audit.Task
 
     def test_a_stable_patch_release_falls_back_to_patch_zero(self):
         missing = VerificationError(
-            "leanprover/verso has published no v4.36.2 release",
+            "leanprover/verso has published no v4.34.2 release",
             code="palomar.toolchain_release_missing",
             owner="palomar",
         )
@@ -1650,14 +1655,14 @@ end Audit.Task
             side_effect=[missing, "3" * 40],
         ) as resolve:
             self.assertEqual(
-                toolchain_verso_commit("leanprover/lean4:v4.36.2"),
+                toolchain_verso_commit("leanprover/lean4:v4.34.2"),
                 "3" * 40,
             )
         self.assertEqual(
             resolve.call_args_list,
             [
-                mock.call("leanprover/verso", "v4.36.2"),
-                mock.call("leanprover/verso", "v4.36.0"),
+                mock.call("leanprover/verso", "v4.34.2"),
+                mock.call("leanprover/verso", "v4.34.0"),
             ],
         )
 
@@ -1678,12 +1683,12 @@ end Audit.Task
 
     def test_missing_exact_and_patch_zero_tags_report_the_release_line(self):
         exact_missing = VerificationError(
-            "leanprover/verso has published no v4.36.2 release",
+            "leanprover/verso has published no v4.34.2 release",
             code="palomar.toolchain_release_missing",
             owner="palomar",
         )
         base_missing = VerificationError(
-            "leanprover/verso has published no v4.36.0 release",
+            "leanprover/verso has published no v4.34.0 release",
             code="palomar.toolchain_release_missing",
             owner="palomar",
         )
@@ -1692,10 +1697,10 @@ end Audit.Task
             side_effect=[exact_missing, base_missing],
         ):
             with self.assertRaises(VerificationError) as raised:
-                toolchain_verso_commit("leanprover/lean4:v4.36.2")
+                toolchain_verso_commit("leanprover/lean4:v4.34.2")
         self.assertEqual(raised.exception.code, "palomar.toolchain_release_missing")
         self.assertEqual(raised.exception.owner, "palomar")
-        self.assertIn("neither v4.36.2 nor v4.36.0", str(raised.exception))
+        self.assertIn("neither v4.34.2 nor v4.34.0", str(raised.exception))
         self.assertTrue(raised.exception.__suppress_context__)
 
     def test_provider_lookup_failures_do_not_trigger_a_fallback(self):
@@ -1713,6 +1718,130 @@ end Audit.Task
                 toolchain_verso_commit("leanprover/lean4:v4.36.2")
         self.assertIs(raised.exception, unavailable)
         resolve.assert_called_once_with("leanprover/verso", "v4.36.2")
+
+    def test_a_listed_toolchain_renders_with_its_pinned_fork_commit(self):
+        manifest = verso_toolchains.load_manifest()
+        with mock.patch("scripts.render_challenge.resolve_release_commit") as resolve:
+            for tag, entry in manifest["toolchains"].items():
+                with self.subTest(tag=tag):
+                    commit = toolchain_verso_commit(f"leanprover/lean4:{tag}")
+                    self.assertEqual(commit, entry["commit"])
+                    self.assertEqual(verso_repository(commit), "PalomarRegistry/verso")
+        resolve.assert_not_called()
+
+    def test_the_releases_palomar_once_patched_have_fork_branches(self):
+        """v4.35.0-rc4, v4.35.0 and v4.36.0-rc1 keep every fix they were patched with."""
+        manifest = verso_toolchains.load_manifest()
+        required = [fix["commit"] for fix in manifest["required_fixes"]]
+        for tag in ("v4.35.0-rc4", "v4.35.0", "v4.36.0-rc1"):
+            with self.subTest(tag=tag):
+                self.assertEqual(manifest["toolchains"][tag]["fixes"], required)
+
+    def test_an_unlisted_toolchain_renders_with_upstream_verso(self):
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit", return_value="3" * 40
+        ) as resolve:
+            self.assertEqual(toolchain_verso_commit("leanprover/lean4:v4.35.0-rc2"), "3" * 40)
+        resolve.assert_called_once_with("leanprover/verso", "v4.35.0-rc2")
+        self.assertEqual(verso_repository("3" * 40), "leanprover/verso")
+
+    def test_a_patch_release_falls_back_to_its_release_lines_fork_branch(self):
+        missing = VerificationError(
+            "leanprover/verso has published no v4.35.1 release",
+            code="palomar.toolchain_release_missing",
+            owner="palomar",
+        )
+        pinned = verso_toolchains.load_manifest()["toolchains"]["v4.35.0"]["commit"]
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit", side_effect=[missing]
+        ) as resolve:
+            self.assertEqual(toolchain_verso_commit("leanprover/lean4:v4.35.1"), pinned)
+        resolve.assert_called_once_with("leanprover/verso", "v4.35.1")
+
+    def test_an_invalid_manifest_is_palomars_to_repair(self):
+        with mock.patch(
+            "scripts.verso_toolchains.load_manifest",
+            side_effect=verso_toolchains.ManifestError("verso-toolchains.json is unreadable"),
+        ):
+            with self.assertRaises(VerificationError) as raised:
+                toolchain_verso_commit("leanprover/lean4:v4.36.0")
+        self.assertEqual(raised.exception.code, "palomar.verso_manifest_invalid")
+        self.assertEqual(raised.exception.owner, "palomar")
+
+    def test_a_known_verso_bug_outside_the_window_is_the_submitters(self):
+        window = verso_toolchains.window_tags(verso_toolchains.load_manifest())
+        outputs = (
+            "error: missing data file for module Challenge.Basic",
+            "uncaught exception: Duplicate document ID: \"Challenge.square\"",
+        )
+        # Plain upstream Verso, and a kept fork branch outside the window.
+        for toolchain in ("leanprover/lean4:v4.35.0-rc2", "leanprover/lean4:v4.35.0-rc4"):
+            for output in outputs:
+                with self.subTest(toolchain=toolchain, output=output):
+                    error = outside_window_verso_failure(toolchain, f"build log\n{output}\n")
+                    self.assertIsInstance(error, SubmitterRenderError)
+                    self.assertEqual(error.code, "toolchain.render_unsupported")
+                    self.assertEqual(error.owner, "submitter")
+                    self.assertFalse(error.retryable)
+                    self.assertIn(f"Use a supported Lean version: {', '.join(window)}", str(error))
+                    self.assertIn(", ".join(window), error.next_action)
+                    diagnostic = render_failure_diagnostic(error, "verso-html")
+                    self.assertEqual(diagnostic["owner"], "submitter")
+        # Any other failure, and every failure in the window, keeps its owner.
+        self.assertIsNone(outside_window_verso_failure("leanprover/lean4:v4.35.0-rc2", "error: oops"))
+        for tag in window:
+            with self.subTest(tag=tag):
+                self.assertIsNone(
+                    outside_window_verso_failure(f"leanprover/lean4:{tag}", outputs[1])
+                )
+
+    def test_execute_refuses_a_verso_commit_that_the_manifest_does_not_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "report.json"
+            prepared = PreparedRenderReport(
+                source=RenderSource(
+                    repository="example/project",
+                    repository_url="https://github.com/example/project",
+                    commit="1" * 40,
+                    challenge_sha256="2" * 64,
+                    paths=AcceptedRenderPaths(
+                        project_path="",
+                        challenge_path="Challenge.lean",
+                        solution_path="Solution.lean",
+                        comparator_config_path="comparator.json",
+                        lakefile_path="lakefile.toml",
+                        lean_toolchain_path="lean-toolchain",
+                    ),
+                ),
+                lean_toolchain="leanprover/lean4:v4.36.0",
+                verso_commit="3" * 40,
+                prepared_at="2026-12-05T00:00:00Z",
+            )
+            output.write_text(json.dumps(prepared.as_dict()), encoding="utf-8")
+            with (
+                mock.patch("scripts.render_challenge.checked_run_repository"),
+                mock.patch(
+                    "scripts.render_challenge.bwrap_source_tag_from_installer",
+                    return_value="v0.12.0",
+                ),
+                mock.patch("scripts.render_challenge.prepare_workspace") as workspace,
+            ):
+                execute(
+                    argparse.Namespace(
+                        work_dir=str(root / "work"),
+                        output=str(output),
+                        bwrap=str(root / "bwrap"),
+                        renderer_commit="4" * 40,
+                        bwrap_source_tag="v0.12.0",
+                        run_repository="PalomarRegistry/PalomarSubmission",
+                        workflow_url="https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/1",
+                    )
+                )
+            workspace.assert_not_called()
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "error")
+            self.assertIn("verso-toolchains.json pins", json.dumps(report))
 
     def test_verso_patch_zero_is_compatible_with_a_stable_patch_release(self):
         self.assertTrue(
@@ -3040,97 +3169,6 @@ class LiterateFailureTests(unittest.TestCase):
         self.assertIn("Failed to load comparators.X", error.detail)
         self.assertIn("exited with code 2", error.detail)
         self.assertLess(len(error.detail), 5_000)
-
-
-class VersoBackportTests(unittest.TestCase):
-    def test_only_authenticated_releases_and_source_are_patched(self):
-        for revision in (
-            "01a09f320122475119588526857a07d218aef600",
-            "304b8561790c50222551c937ce02928df0d5b445",
-            "f7a4dc6867f8df27778b2b320763ec9e3b7be070",
-        ):
-            with self.subTest(revision=revision):
-                self.check_authenticated_release(revision)
-
-    def check_authenticated_release(self, revision):
-        from scripts.render_challenge import apply_verso_backports
-
-        original = (
-            "    let env ← importModules (extraImports.map ({module := ·}) ++ imports) {} "
-            "(loadExts := true) (arts := importArts)\n"
-            "\ndef findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n"
-            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n"
-            "  return stx\n"
-            "where\n"
-            "  identMatch (stx1 stx2 : Syntax) : Bool :=\n"
-            "    normIdent stx1 == normIdent stx2\n"
-        ).encode()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            target = root / ".lake/packages/verso/src/verso-literate/VersoLiterateMain.lean"
-            target.parent.mkdir(parents=True)
-            target.write_bytes(original)
-            manifest = {
-                "version": "1.1.0", "packagesDir": ".lake/packages",
-                "packages": [{"name": "verso", "type": "git", "url": "https://github.com/leanprover/verso",
-                              "rev": revision}],
-            }
-            (root / "lake-manifest.json").write_text(json.dumps(manifest))
-            self.assertIsNone(apply_verso_backports(root, root, "f" * 40))
-            self.assertEqual(target.read_bytes(), original)
-            with self.assertRaisesRegex(VerificationError, "differs from"):
-                apply_verso_backports(root, root, revision)
-            with mock.patch.dict("scripts.render_challenge.VERSO_MODULE_IMPORT_BACKPORT_SOURCES",
-                                 {revision: hashlib.sha256(original).hexdigest()}):
-                evidence = apply_verso_backports(root, root, revision)
-                self.assertIn("if HeaderSyntax.isModule headerStx then .server else .private",
-                              target.read_text())
-                self.assertIn("(level := level)", target.read_text())
-                self.assertIn("stx1.getPos? == stx2.getPos? && stx1.getTailPos? == stx2.getTailPos?",
-                              target.read_text())
-                self.assertNotIn("    normIdent stx1 == normIdent stx2\n", target.read_text())
-                patched = target.read_text()
-                self.assertIn("\npartial def findDocstringDefs ", patched)
-                self.assertIn("  let (stx, defSites) ← (rewriteAttrComments stx).run defSites\n", patched)
-                self.assertIn("where\n  rewriteAttrComments (stx : Syntax) :", patched)
-                self.assertIn("\n  identMatch (stx1 stx2 : Syntax) : Bool :=\n    let stx1", patched)
-                self.assertEqual(
-                    evidence["fixes"],
-                    [
-                        "dotted-declaration-docstring-attribution",
-                        "attribute-defined-constant-docstring-attribution",
-                    ],
-                )
-                self.assertEqual(
-                    evidence["upstream_commits"],
-                    [
-                        "cb7dc84d54b69269254bf4390a2e53db49a0e26f",
-                        "2cf1199d3f0859536d6e656e30d754925804fb56",
-                    ],
-                )
-                self.assertEqual(evidence["after_sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
-                target.write_bytes(original)
-                manifest["packages"][0]["url"] = "https://github.com/attacker/verso"
-                (root / "lake-manifest.json").write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(VerificationError, "identity"):
-                    apply_verso_backports(root, root, revision)
-                self.assertEqual(target.read_bytes(), original)
-            without_match = original.replace(b"    normIdent stx1 == normIdent stx2\n", b"")
-            target.write_bytes(without_match)
-            manifest["packages"][0]["url"] = "https://github.com/leanprover/verso"
-            (root / "lake-manifest.json").write_text(json.dumps(manifest))
-            with mock.patch.dict("scripts.render_challenge.VERSO_MODULE_IMPORT_BACKPORT_SOURCES",
-                                 {revision: hashlib.sha256(without_match).hexdigest()}):
-                with self.assertRaisesRegex(VerificationError, "identifier match is not unique"):
-                    apply_verso_backports(root, root, revision)
-            self.assertEqual(target.read_bytes(), without_match)
-            without_attribute_anchor = original.replace(b"  return stx\nwhere\n", b"")
-            target.write_bytes(without_attribute_anchor)
-            with mock.patch.dict("scripts.render_challenge.VERSO_MODULE_IMPORT_BACKPORT_SOURCES",
-                                 {revision: hashlib.sha256(without_attribute_anchor).hexdigest()}):
-                with self.assertRaisesRegex(VerificationError, "attribute docstring anchor is not unique"):
-                    apply_verso_backports(root, root, revision)
-            self.assertEqual(target.read_bytes(), without_attribute_anchor)
 
 
 class CallSignatureTests(unittest.TestCase):

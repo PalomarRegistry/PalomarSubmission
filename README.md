@@ -2,10 +2,44 @@
 
 Mechanical verification for the Palomar registry.
 
-The new-submission toolchain minimum does not prevent rendering an already
-verified historical edition. Registration rendering supports Lean 4.28 and later,
-still binding the exact source, paths, Challenge hash and reviewed comparison.
-It does not admit an older toolchain for a new mechanical verification.
+Each Challenge is rendered with a Verso built by the submission's own Lean.
+[`verso-toolchains.json`](verso-toolchains.json) records which Verso each Lean
+version gets, and its `window` lists the Lean versions with guaranteed fixes: the
+two most recent stable Lean releases, the most recent release candidate (unless a
+stable release is as new), and the Lean versions of Mathlib master and Tau Ceti
+main. The window decides which fixes are guaranteed, not which versions are
+accepted: verification accepts any toolchain from the minimum in
+`toolchains.json` up, as before.
+
+- A Lean version with an entry in `verso-toolchains.json` renders with its pinned
+  commit on a `palomar/<tag>` branch of
+  [PalomarRegistry/verso](https://github.com/PalomarRegistry/verso), Palomar's fork
+  of Verso: upstream's release for that version plus the manifest's
+  `required_fixes` it predates, cherry-picked with `git cherry-pick -x`. Every
+  version in the window has an entry with every required fix.
+- Branches are never retired. A version that leaves the window keeps its entry and
+  keeps rendering with its branch, so it never loses a fix; only new required
+  fixes stop being mandatory for it. Each entry's `fixes` lists exactly the
+  required fixes its commit contains. v4.35.0-rc4, v4.35.0 and v4.36.0-rc1, which
+  Palomar once patched at render time, have branches with the same fixes.
+- Any other Lean version renders with the plain upstream Verso release for it, on
+  a best-effort basis, as before (Lean 4.28 and later; a stable patch release with
+  no Verso release of its own uses its release line's `vX.Y.0`). If such a render,
+  or a kept branch outside the window, stops on a known Verso bug that a required
+  fix addresses, the failure is the submitter's (`toolchain.render_unsupported`)
+  and names the window's versions to move to.
+
+The renderer never patches Verso source, and records the commit it built as
+`verso_commit`. CI checks the manifest in the required `test` job:
+`scripts/verso_toolchains.py check` fails when the computed window differs from
+the manifest's, a window commit lacks a required fix, an entry's `fixes` differ
+from what its commit contains, a `palomar/*` branch of the fork has no entry, or
+an entry or fix that the base commit records was removed; and the
+`verso_fixtures` jobs, which `test` requires, build every pinned commit and
+render the fork's fixture Challenges for the fixes it lists. The daily `Verso
+toolchains` workflow runs the same check and keeps one tracking issue open while
+it fails. The fork's own CI renders the fixtures with every `palomar/*` branch
+daily.
 
 When a Solution-only dependency conflicts with Verso, rendering isolates the
 canonical Challenge libraries and their exact pinned manifest closures in its
@@ -15,21 +49,6 @@ Conflicts inside the Challenge closure remain errors. Render reports identify
 excluded proof-only packages. Contained parent-relative dependencies in nested
 projects keep the repository layout; only the three source-identical Plausible
 revisions explicitly listed in the renderer may share a package pin.
-
-For Challenge rendering on Lean 4.35.0-rc4, 4.35.0, and 4.36.0-rc1, Palomar backports
-[Verso #1043](https://github.com/leanprover/verso/pull/1043) to the exact released
-Verso sources. The complete source digest is checked before applying the
-conditional server/private import-level fix. The same authenticated source also
-gets a Palomar fix to docstring attribution: Verso missed the definition site of a
-structure or class with a dotted name (such as `structure A.B`), gave its docstring
-to the first documented field, and then failed with `Duplicate document ID`. It also
-gets the docstring attribution fix of [Verso #1089](https://github.com/leanprover/verso/pull/1089):
-when an attribute defines a further constant with its own docstring, as Mathlib's
-`@[to_additive Foo /-- ... -/]` does, Verso gave the declaration's docstring to that
-constant too and failed the same way. Render reports record the upstream commits,
-the `fixes`, and before/after source digests in `verso_backport`; `verso_commit`
-identifies the unpatched release, and `renderer_commit` identifies the backport
-implementation.
 
 [**Submit a Lean-verified result →**](https://submit.palomar-registry.org)
 
@@ -409,10 +428,8 @@ tooling revisions are derived from release tags, which is what a table of them
 kept getting wrong. Everything that judges a submission ships in the submitted
 toolchain itself, so verification records the lean4 commit its release tag
 names together with the digests of the installed binaries. Rendering selects
-the exact Verso release tag; when a stable positive Lean patch release has no
-exact Verso tag, Palomar uses that same major/minor release line's patch-zero
-tag and rebuilds the pinned source with the submission's exact Lean toolchain.
-Release candidates never fall back. The resolved Verso commit is recorded in
+the Verso for the toolchain from `verso-toolchains.json`, or else the exact
+upstream Verso release tag (see above); the resolved Verso commit is recorded in
 the render report. The file is deliberately a closed record containing only
 its schema version and the minimum Lean release; it does not claim to configure
 tooling repositories that the verifier does not read from it.
