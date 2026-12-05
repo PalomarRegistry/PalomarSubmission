@@ -98,8 +98,8 @@ still records the inherited profile.
 The approved `palomar-namespace-32x64-v1` profile provides 32 CPU / 64 GiB
 with the same execution budget. PalomarServer may authorize one automatic retry
 on that tier for an allowlisted authenticated GitHub account after Reviewer has
-validated an OOM or timeout. Accounts without access are told to contact Kim
-Morrison (@kim-em on GitHub) with their workflow URL. Candidate log text and exit
+validated an OOM or timeout. Accounts without access are told to ask in the
+#Palomar channel on the Lean Zulip with their workflow URL. Candidate log text and exit
 code 137 do not authorize a retry; trusted cgroup telemetry and supervisor
 deadlines supply the structured resource evidence. Both Namespace profiles run
 the real sandbox boundary tests in CI.
