@@ -49,6 +49,22 @@
         "job_timeout_minutes": 1440,
         "execution_budget_seconds": 82800
       }
+    },
+    "palomar-baif-c8a-48xlarge-v1": {
+      "runner": {
+        "provider": "baif-self-hosted",
+        "label": "palomar-baif-c8a-48xlarge-v1",
+        "labels": [
+          "palomar-baif-c8a-48xlarge-v1"
+        ],
+        "architecture": "x86_64",
+        "minimum_cpus": 192
+      },
+      "limits": {
+        "minimum_host_memory_bytes": 214748364800,
+        "job_timeout_minutes": 1440,
+        "execution_budget_seconds": 82800
+      }
     }
   }
 }

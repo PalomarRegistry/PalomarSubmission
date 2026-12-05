@@ -468,7 +468,8 @@ it is not a reservation or a promise about later free capacity.
 
 Each hosted or Namespace profile supplies 330 minutes of verifier capacity
 inside its 350-minute job, and the operator-launched
-`palomar-aws-r7i-16xlarge-v1` supplies 82,800 seconds (23 hours) inside its
+`palomar-aws-r7i-16xlarge-v1` and the operator-provided
+`palomar-baif-c8a-48xlarge-v1` each supply 82,800 seconds (23 hours) inside a
 1,440-minute job; the report records the profile and its resolved
 runner, and every phase's record carries the cgroup limits and rlimits the
 supervisor actually applied on that host (`rlimits_applied` is the value after
@@ -623,6 +624,59 @@ Because the runner exists only on demand, `ci.yml` cannot prove this boundary
 on every change as it does for Namespace; the verifier's own supervisor and
 confinement probes, which run before any candidate code on every run, are the
 proof on this host.
+
+### The operator-provided BAIF runner
+
+`palomar-baif-c8a-48xlarge-v1` serves the same rare projects as the AWS
+profile, on hardware Palomar does not pay for by the hour: the BAIF machine, an
+AWS c8a.48xlarge (192 vCPU AMD EPYC 9R45, 384 GiB, Ubuntu 24.04) that is also
+the CI host for leanprover-community/riemann-hypothesis. Its runner is not a
+dedicated machine, and the profile says what a job there gets: all 192 CPUs,
+unpinned and shared with that project's runners, and a 200 GiB memory ceiling
+(`minimum_host_memory_bytes` is exactly 200 GiB, which is what the verifier
+sees through its ancestor cgroup), with the same 1,440-minute job and
+82,800-second budget as the AWS profile. The host, its operator procedure and
+these choices are in [`ops/baif-runner`](ops/baif-runner/README.md).
+
+The trigger model is the AWS runner's. The resolver hands out the label only
+for a `workflow_dispatch` in this repository; the runner registers to this
+repository alone from a just-in-time configuration that a Technical Maintainer
+mints on their own machine for one job, so it is ephemeral and its only label
+is the profile id; and its job-started hook, which lives on the host outside
+any tree a pull request can edit, refuses every job that is not a
+`workflow_dispatch` on `main` of `submission.yml` (`verify`) or
+`render-challenge.yml` (`render`) by killing the runner's processes before any
+step starts. The label has a runner only while a configuration is spooled, so
+between operator retries nothing can pick a job up. The same residual applies:
+a pull request that names the label while a runner waits consumes it.
+
+What differs is that the host outlives the job and is shared, so the job user
+gets no root at all. It is an unprivileged user of its own with no sudo, no
+other groups, no cron or at jobs, and a fresh home directory for every job;
+when the job ends every process it owns is killed, its user manager is
+stopped, and its home, temporary files and tool cache are deleted. The runner
+runs in a transient system unit with `NoNewPrivileges`, a read-only system,
+other users' homes hidden, and no route to instance metadata or private
+addresses (both a cgroup address filter and per-user firewall rules, so the
+user manager's scopes are covered too). Its own user manager hands the
+verifier the same `systemd-run --user --scope --property=Delegate=yes` cgroup
+as on the hosted and AWS runners, and the memory ceiling sits on the user's
+slice, above both the runner and those scopes. The two workflow steps that need
+root are not run there: `Free disk space` is skipped for the
+`baif-self-hosted` provider, because it deletes system directories, and the
+bubblewrap build installs its build dependencies only where they are missing,
+which on this host they never are. Bubblewrap's AppArmor profile, which grants
+only `userns` and only to the job's fixed bubblewrap path, is loaded by the
+host's administrator, and `scripts/install_bwrap.sh` loads it itself only when
+the binary it built cannot already create a user namespace. The verifier's
+supervisor and confinement probes run before any candidate code on every run,
+exactly as on the AWS runner, and are the proof on this host.
+
+The job runs with a raised OOM score, so if the host as a whole ran short the
+kernel would end the Palomar job before a riemann-hypothesis job. A job here
+competes for CPU with that project's runners, so its wall-clock times are
+comparable with other runs only roughly; the report records the effective
+CPUs and memory it saw.
 
 Memory ceilings use the minimum of host RAM and visible ancestor cgroup limits;
 CPU evidence uses affinity and ancestor quotas. Workload limits are absolute

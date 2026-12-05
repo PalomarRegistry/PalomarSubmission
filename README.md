@@ -88,6 +88,11 @@ is an ephemeral EC2 instance launched for one job with
 [`ops/aws-runner`](ops/aws-runner/README.md); it is never the default, never an
 automatic retry, and not selectable by a submitter or a reusable caller.
 [`SECURITY.md`](SECURITY.md) describes how it is kept to operator dispatches.
+The operator-only `palomar-baif-c8a-48xlarge-v1` profile serves the same
+projects on the BAIF machine, a 192 CPU / 384 GiB host shared with another
+project's CI: all 192 CPUs unpinned and a 200 GiB memory ceiling, with the same
+job and budget. A Technical Maintainer spools a one-job runner for it with
+[`ops/baif-runner`](ops/baif-runner/README.md).
 
 The profile is workflow/report metadata, not a field in `comparator.json`.
 It records the existing 95%/98% memory pressure/ceiling policy and the
