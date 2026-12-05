@@ -75,8 +75,9 @@ declarations is verified and reviewed as a whole. CI then:
 5. builds the Solution under Palomar's own bubblewrap sandbox, exports the
    canonical Challenge and the built Solution with the toolchain's exporter,
    and has `lake comparator` judge the two exports, permitting at most the
-   three standard axioms and running the Solution through Lean's kernel and
-   the toolchain's bundled NanoDa kernel, then independently attempts con-ron replay;
+   three standard axioms and running the Solution through Lean's kernel, then
+   replays the exported Solution with con-ron as the mandatory second kernel
+   (con-leche decides when con-ron cannot) and with NanoDa as an advisory check;
 6. publishes a machine-readable report as a run artifact.
 
 Verification is dispatched by the submission server, not started from this
@@ -282,31 +283,54 @@ The optional `enable_nanoda` field in a submitted `comparator.json` is retained
 for upstream compatibility but is deliberately non-authoritative: missing,
 false, or any other JSON value does not disable or block verification, and a
 submitted `external_kernels` is rejected. The trusted runner writes a separate
-protected configuration that registers the toolchain's bundled NanoDa kernel
-and passes that copy to `lake comparator`. Lean and NanoDa must both accept.
-The runner then replays the exact protected Solution export with con-ron in a
-separate sandbox. A recognized inductive-support decline, fuel exhaustion, or
-authenticated capacity limit can leave that advisory replay inconclusive;
-an actual rejection, unknown error, or non-standard axiom still blocks acceptance.
-The replay has a 30-minute cap inside the existing shared verification budget,
-reserving a minute for report finalization. Both positive and ill-typed negative
-controls must pass before any submission is built. The report's `kernels` lists
-only successful independent kernels; bounded `kernel_attempts` evidence and a
-workflow warning record any decline. Entries display the recorded successful
-kernels, so a declined con-ron is never presented as having verified the proof.
-Technical Maintainers can update con-ron independently of the source compiler by
-reviewing and merging `checker-revisions.json` in this repository. Each exact
-source toolchain maps to an official Lean release, its release commit, archive
-SHA-256 and executable SHA-256. No submission setting or environment variable
-can select an update. The runner authenticates both digests, stores the executable
-outside candidate-writable paths, and requires the same positive and negative
-controls before using it. Download, authentication or control failures stop
-verification. The initial update uses con-ron from Lean 4.36.0-rc1 for the four
-supported Lean 4.35 releases; Lean, Lake, the exporter and NanoDa stay pinned to
-the submitted source toolchain. `tool_digests` records the executable actually
-run, and `con_ron_checker` records the release provenance in the archived public
-mechanical report. Updating the manifest requires the normal repository review,
-CI and deployment process; it never rewrites an existing entry's evidence.
+protected configuration, which registers no external kernel, and passes that
+copy to `lake comparator`, so Lean's kernel judges the proof there.
+
+The runner then replays the exact protected Solution export in separate
+sandboxes:
+
+- **con-ron** is the mandatory second kernel. Its acceptance or rejection is
+  final.
+- **con-leche** from the same release decides instead when con-ron cannot:
+  when it runs out of time or memory, hits its own size, fuel or stack limits,
+  or declines an unsupported feature. con-leche has a machine-checked
+  consistency proof, and con-ron is proved to match it. If neither can
+  decide, verification stops (`palomar.second_kernel_inconclusive`).
+- **NanoDa** then runs as an advisory check under its own caps: half an hour,
+  and 60% of the worker's memory. Its acceptance is recorded. A recognised
+  NanoDa size limit (such as its 31-bit index capacity), stack overflow, or
+  running out of time or memory is reported as a non-retryable warning, never
+  as a rejection or a kernel disagreement. Any other NanoDa failure is treated
+  as a rejection.
+
+Any rejection blocks acceptance (`palomar.kernel_disagreement`, for Palomar to
+examine; retrying the same commit gives the same result). con-ron's cap is an
+hour, and never more than half of the remaining shared budget, so a slow
+con-ron always leaves con-leche at least as long; con-leche's cap is three
+hours, reserving a minute for report finalization. Positive and ill-typed
+negative controls for con-ron, con-leche and NanoDa must all pass before any
+submission is built. The report's `kernels` lists only the independent kernels
+that accepted the export; `kernel_attempts` records every attempt, and a
+workflow warning records a con-ron hand-over or an advisory NanoDa failure.
+Entries display the recorded successful kernels.
+
+Technical Maintainers can update con-ron and con-leche independently of the
+source compiler by reviewing and merging `checker-revisions.json` in this
+repository. Each exact source toolchain maps to one official Lean release, its
+release commit, archive SHA-256 and the SHA-256 of both executables, so the two
+checkers always come from the same release. No submission setting or
+environment variable can select an update. The runner authenticates every
+digest, stores the executables outside candidate-writable paths, and requires
+the controls before using them. Download, authentication or control failures
+stop verification. Every supported toolchain older than Lean 4.37.0-rc2 uses
+con-ron and con-leche from Lean 4.37.0-rc2, which read the older exports;
+newer toolchains use the checkers they bundle. Lean, Lake, the exporter and
+NanoDa stay pinned to the submitted source toolchain. `tool_digests` records
+the con-ron executable actually run; `con_ron_checker` and `con_leche_checker`
+record the release provenance (and con-leche's executable digest) in the
+archived public mechanical report. Updating the manifest requires the normal
+repository review, CI and deployment process; it never rewrites an existing
+entry's evidence.
 
 AI review is not part of this repository's CI.
 [`PalomarReviewer`](https://github.com/PalomarRegistry/PalomarReviewer) runs it

@@ -3210,8 +3210,11 @@ review:
                 ),
                 mock.patch("scripts.verify_submission.ensure_lake_manifest", return_value=False),
                 mock.patch(
-                    "scripts.checker_updates.materialize_checker",
-                    side_effect=lambda _toolchain, bundled, _destination: (bundled, {"kind": "bundled"}),
+                    "scripts.checker_updates.materialize_checkers",
+                    side_effect=lambda _toolchain, bundled, _destination: (
+                        {name: bundled["con-ron"] for name in ("con-ron", "con-leche")},
+                        {name: {"kind": "bundled"} for name in ("con-ron", "con-leche")},
+                    ),
                 ),
                 mock.patch(
                     "scripts.verify_submission.materialize_packages",
@@ -5277,13 +5280,9 @@ class LakeComparatorTests(unittest.TestCase):
             prefix = self.toolchain(Path(directory))
             tools = verifier.toolchain_tools(prefix)
             self.assertEqual(set(tools), set(verifier.TOOLCHAIN_TOOLS))
-            self.assertEqual(
-                verifier.protected_kernels(tools),
-                {
-                    "nanoda": [str(prefix / "bin" / "nanoda_bin")],
-                    "con-ron": [str(prefix / "bin" / "con-ron"), "--jobs=2"],
-                },
-            )
+            # Lean's kernel is the only kernel `lake comparator` runs; the
+            # second kernel and NanoDa replay the protected export separately.
+            self.assertEqual(verifier.protected_kernels(tools), {})
             (prefix / "bin" / "con-ron").unlink()
             with self.assertRaises(VerificationError) as raised:
                 verifier.toolchain_tools(prefix)

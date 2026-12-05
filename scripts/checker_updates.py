@@ -1,13 +1,16 @@
-"""Materialize maintainer-pinned con-ron updates independently of the compiler.
+"""Materialize maintainer-pinned con-ron and con-leche updates independently of the compiler.
 
 Only the manifest shipped with this verifier can select an update. Submitted
 Lake files, environment variables and configuration cannot choose a checker.
+Both checkers of an update come from one official Lean release, so con-leche
+is always the reference implementation con-ron is proved to match.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
@@ -36,11 +39,14 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def revision_manifest() -> dict[str, dict[str, str]]:
+CHECKERS = ("con-ron", "con-leche")
+
+
+def revision_manifest() -> dict[str, dict[str, Any]]:
     document = json.loads(MANIFEST.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    if set(document) != {"schema_version", "con_ron"} or document["schema_version"] != 1:
+    if set(document) != {"schema_version", "checkers"} or document["schema_version"] != 2:
         raise ValueError("unsupported checker revision manifest")
-    revisions = document["con_ron"]
+    revisions = document["checkers"]
     if not isinstance(revisions, dict):
         raise ValueError("checker revisions must be keyed by exact source toolchain")
     for source, revision in revisions.items():
@@ -50,15 +56,22 @@ def revision_manifest() -> dict[str, dict[str, str]]:
             "release_tag", "release_commit", "archive_sha256", "binary_sha256",
         }:
             raise ValueError("invalid checker revision fields")
-        if not TAG.fullmatch(revision["release_tag"]):
+        if not isinstance(revision["release_tag"], str) or not TAG.fullmatch(revision["release_tag"]):
             raise ValueError("invalid checker release tag")
-        for field, length in (("release_commit", 40), ("archive_sha256", 64), ("binary_sha256", 64)):
-            if not re.fullmatch(r"[0-9a-f]{" + str(length) + "}", revision[field]):
+        for field, length in (("release_commit", 40), ("archive_sha256", 64)):
+            if not isinstance(revision[field], str) or not re.fullmatch(
+                r"[0-9a-f]{" + str(length) + "}", revision[field]
+            ):
                 raise ValueError(f"invalid checker {field}")
+        binaries = revision["binary_sha256"]
+        if not isinstance(binaries, dict) or set(binaries) != set(CHECKERS) or not all(
+            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in binaries.values()
+        ):
+            raise ValueError("invalid checker binary_sha256")
     return revisions
 
 
-def selected_revision(toolchain: str) -> dict[str, str] | None:
+def selected_revision(toolchain: str) -> dict[str, Any] | None:
     return revision_manifest().get(toolchain)
 
 
@@ -70,13 +83,42 @@ def verify_release_commits(resolve: Callable[[str, str], str]) -> None:
             raise ValueError(f"pinned checker release commit disagrees with the official tag {tag}")
 
 
-def materialize_checker(toolchain: str, bundled: Path, destination: Path) -> tuple[Path, dict[str, Any]]:
-    """Return the actual executable and public provenance; never fall back on failure."""
+def bundled_checkers(lean_prefix: Path) -> dict[str, Path | None]:
+    """The toolchain's own checker executables, or None where it bundles none."""
+    found: dict[str, Path | None] = {}
+    for name in CHECKERS:
+        path = lean_prefix / "bin" / name
+        usable = not path.is_symlink() and path.is_file() and os.access(path, os.X_OK)
+        found[name] = path.resolve(strict=True) if usable else None
+    return found
+
+
+def materialize_checkers(
+    toolchain: str, bundled: dict[str, Path | None], destination: Path
+) -> tuple[dict[str, Path], dict[str, dict[str, Any]]]:
+    """Return each checker's executable and public provenance; never fall back on failure.
+
+    A toolchain the manifest names gets both checkers from the one pinned
+    release. Any other toolchain must bundle both itself.
+    """
     archive = None
     try:
         revision = selected_revision(toolchain)
         if revision is None:
-            return bundled, {"kind": "bundled", "source_toolchain": toolchain}
+            missing = [name for name in CHECKERS if bundled.get(name) is None]
+            if missing:
+                raise VerificationError(
+                    f"the selected Lean toolchain does not bundle: {', '.join(missing)}",
+                    code="palomar.toolchain_incomplete",
+                    owner="palomar",
+                    next_action=(
+                        "Do not change the repository. Palomar must add support for this Lean release."
+                    ),
+                )
+            return (
+                {name: bundled[name] for name in CHECKERS},  # type: ignore[misc]
+                {name: {"kind": "bundled", "source_toolchain": toolchain} for name in CHECKERS},
+            )
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             raise ValueError("pinned checker updates currently require Linux x86_64")
         destination.mkdir(parents=True, exist_ok=False)
@@ -85,23 +127,36 @@ def materialize_checker(toolchain: str, bundled: Path, destination: Path) -> tup
         url = f"https://github.com/leanprover/lean4/releases/download/{release}/{stem}.tar.zst"
         archive = destination / "release.tar.zst"
         download(url, archive, revision["archive_sha256"], max_bytes=700 * 1024 * 1024)
-        # The archive is authenticated before parsing, and only this exact
-        # member is written to stdout. tar never extracts paths onto the host.
-        completed = subprocess.run(
-            ["tar", "--zstd", "-xOf", str(archive), "--", f"{stem}/bin/con-ron"],
-            capture_output=True, check=True, timeout=300,
-        )
-        binary = completed.stdout
-        if hashlib.sha256(binary).hexdigest() != revision["binary_sha256"]:
-            raise DownloadAuthenticationError("checker binary checksum mismatch")
-        executable = destination / "con-ron"
-        executable.write_bytes(binary)
-        executable.chmod(0o555)
-        return executable.resolve(), {
-            "kind": "maintainer-pinned-release", "source_toolchain": toolchain,
-            **revision, "archive_url": url,
-        }
+        executables: dict[str, Path] = {}
+        provenance: dict[str, dict[str, Any]] = {}
+        for name in CHECKERS:
+            # The archive is authenticated before parsing, and only this exact
+            # member is written to stdout. tar never extracts paths onto the host.
+            completed = subprocess.run(
+                ["tar", "--zstd", "-xOf", str(archive), "--", f"{stem}/bin/{name}"],
+                capture_output=True, check=True, timeout=300,
+            )
+            binary = completed.stdout
+            expected = revision["binary_sha256"][name]
+            if hashlib.sha256(binary).hexdigest() != expected:
+                raise DownloadAuthenticationError(f"{name} binary checksum mismatch")
+            executable = destination / name
+            executable.write_bytes(binary)
+            executable.chmod(0o555)
+            executables[name] = executable.resolve()
+            provenance[name] = {
+                "kind": "maintainer-pinned-release", "source_toolchain": toolchain,
+                "release_tag": release, "release_commit": revision["release_commit"],
+                "archive_sha256": revision["archive_sha256"], "binary_sha256": expected,
+                "archive_url": url,
+            }
+        return executables, provenance
+    except VerificationError:
+        raise
     except (OSError, ValueError, TypeError, subprocess.SubprocessError, RuntimeError) as error:
+        # Never leave one authenticated checker beside a failed one.
+        for name in CHECKERS:
+            (destination / name).unlink(missing_ok=True)
         code, retryable = "palomar.checker_policy_invalid", False
         if isinstance(error, DownloadAuthenticationError):
             code = "palomar.checker_authentication_failed"

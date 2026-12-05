@@ -229,8 +229,8 @@ sandbox.
 
 The submitted `enable_nanoda` field is non-authoritative and a submitted
 `external_kernels` is rejected: the runner writes a protected configuration
-that registers the toolchain's bundled `nanoda_bin` as an external kernel
-and replaces only the Challenge module name with
+that registers no external kernel (the independent checkers replay the
+export separately) and replaces only the Challenge module name with
 the per-run protected alias. The comparator's exit code is read the way it is
 meant: 2 is a run that could not start, and 1 is a rejection only when the
 transcript carries one of the comparator's own comparison or axiom verdicts,
@@ -352,8 +352,8 @@ plausibly named definition. A reviewer still has to read the pinned source and
 the definitions it uses; the core-notation rendering closes notation and macro
 spoofing only.
 
-The toolchain's `lake`, `lean`, `leanexport`, `leanchecker`, `nanoda_bin` and
-`con-ron`, bubblewrap, the supervisor scripts, the protected Comparator
+The toolchain's `lake`, `lean`, `leanexport`, `leanchecker` and `nanoda_bin`,
+the selected `con-ron` and `con-leche`, bubblewrap, the supervisor scripts, the protected Comparator
 configuration, both exports and the verifier script are outside the writable
 allowlist. Their hashes are captured before any project configuration executes
 and checked before and after sandboxed phases.
@@ -383,23 +383,26 @@ anywhere.
 
 GitHub Actions, bubblewrap, elan releases, and source-built verifier tools are
 pinned to immutable revisions or checksums. `lake comparator`, `leanexport`,
-`leanchecker` and NanoDa ship in the submitted Lean toolchain. Con-ron may come
-from a separately authenticated official release selected in the maintainer's
-checker manifest. Lean and NanoDa are
-mandatory; con-ron is an additional advisory replay after both accept. Its
-recognized support or capacity declines are recorded without claiming an
-acceptance. Actual rejections, unknown errors and disallowed axioms block
-verification. An input that intentionally reaches a supported decline does not
-receive con-ron assurance. Positive and ill-typed negative controls prevent a
-broken checker from silently declining all submissions. The record therefore
+`leanchecker` and NanoDa ship in the submitted Lean toolchain. Con-ron and
+con-leche come from the toolchain or from one separately authenticated official
+release selected in the maintainer's checker manifest. Lean's kernel and a
+second kernel are mandatory: con-ron, or con-leche from the same release when
+con-ron runs out of time or memory, reaches a size, fuel or stack limit, or
+declines a feature. A con-ron rejection is final and is never handed to
+con-leche. If neither decides, verification stops. NanoDa is advisory: its
+acceptance is recorded, its recognised capacity failures (its 31-bit index
+limit, stack overflow, the time and memory caps of its phase) are reported as
+non-retryable warnings, and any other NanoDa failure blocks as a rejection.
+Positive and ill-typed negative controls for all three prevent a broken checker
+from silently declining, or failing on, every submission. The record therefore
 carries the lean4 commit the toolchain's release tag names, resolved from the
 tag rather than from a table (a table is a second place for the answer to be
 wrong, and it kept being the wrong one), together with the sha256 of each of
 the binaries actually executed, the successful independent kernels, the
 mandatory configuration's own digest and text, and the bubblewrap release.
 The archived public mechanical report additionally records `con_ron_checker`
-with the selected checker release commit, archive URL and both digests; an
-updated con-ron digest is not a binary from `toolchain_commit`. The digests cover the entrypoints; the shared libraries they load
+and `con_leche_checker` with the selected checker release commit, archive URL
+and digests; an updated checker digest is not a binary from `toolchain_commit`. The digests cover the entrypoints; the shared libraries they load
 (`lake comparator` itself lives in `libLake_shared.so`) are pinned by the
 release commit and the read-only toolchain binding rather than digested. The
 floor in `toolchains.json` is the oldest toolchain whose comparator Palomar
@@ -705,11 +708,11 @@ the original job allowance. Checksum, authentication, absent revision, and build
 failures do not restart verification. Progress reports preserve semantic stages
 and trusted resource measurements for interrupted runs.
 
-Maintainer-selected con-ron updates are closed entries in
+Maintainer-selected con-ron and con-leche updates are closed entries in
 `checker-revisions.json`, shipped with the trusted verifier. The source compiler,
-Lean kernel, exporter and NanoDa do not change. An update names an official Lean
-release and authenticates both its archive and con-ron executable before any
-candidate code runs. The selected executable is protected and snapshotted with
+Lean kernel, exporter and NanoDa do not change. An update names one official Lean
+release and authenticates its archive and both checker executables before any
+candidate code runs. The selected executables are protected and snapshotted with
 the other judge tools; positive and ill-typed negative controls remain mandatory.
 The report records the actual executable digest and independent release
 provenance. Candidate configuration and environment cannot request an update,

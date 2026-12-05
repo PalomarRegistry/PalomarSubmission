@@ -62,11 +62,13 @@ MAX_CHALLENGE_LINES = 1000
 MAX_CONFIGURATION_BYTES = 1024 * 1024
 MAX_CORRECTION_BASELINE_BYTES = 2 * 1024 * 1024
 STANDARD_AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
-# The checkers `lake comparator` runs besides Lean's own kernel: the name the
-# protected configuration registers each under, and the binary the selected
-# toolchain bundles for it. They are the binaries `--paranoid` would run;
-# A maintainer-pinned con-ron update may be selected independently below.
-PROTECTED_KERNELS = (("nanoda", "nanoda_bin"), ("con-ron", "con-ron"))
+# `lake comparator` runs Lean's own kernel and no external kernel. The
+# mandatory second kernel is con-ron, replayed on the same protected export in
+# its own sandbox; when con-ron cannot decide (a time, size, fuel or stack
+# limit, or an unsupported feature), con-leche from the same release decides
+# instead. NanoDa then runs as an advisory checker. A maintainer-pinned
+# con-ron/con-leche release may be selected in `checker-revisions.json`.
+PROTECTED_KERNELS: tuple[tuple[str, str], ...] = ()
 # #157/#158 measured the 734 MB li2 export at about 10.7 GiB for the
 # comparator phase with 2 workers, versus 17.6 GiB with 4. Two leaves
 # headroom on the 16 GB standard runner; total runtime was about
@@ -75,7 +77,18 @@ PROTECTED_KERNELS = (("nanoda", "nanoda_bin"), ("con-ron", "con-ron"))
 # parallelism implementation changes. Compare peak memory and runtime
 # on representative large exports before changing it.
 CON_RON_JOBS = 2
-CON_RON_REPLAY_SECONDS = 30 * 60
+# con-ron took 6,057 s on the four colour entry, where con-leche took 1,120 s.
+# con-ron's cap leaves con-leche at least as long again within the shared
+# deadline, so a slow con-ron hands over well before the job budget ends.
+CON_RON_REPLAY_SECONDS = 60 * 60
+CON_LECHE_REPLAY_SECONDS = 3 * 60 * 60
+# NanoDa is advisory and runs last. Its own caps keep a capacity failure (it
+# needed 249 GiB before failing at its 31-bit limit on one submission) from
+# consuming the run: a share of the worker's memory and half an hour.
+NANODA_SECONDS = 30 * 60
+NANODA_MEMORY_PERCENT = 60
+NANODA_THREADS = 4
+REPORT_RESERVE_SECONDS = 60
 # The toolchain binaries a verification runs, each digested into the record.
 TOOLCHAIN_TOOLS = ("lake", "lean", "leanexport", "leanchecker", "nanoda_bin", "con-ron")
 BWRAP_SOURCE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
@@ -1215,7 +1228,8 @@ def protected_comparator_config(
     The submitted file supplies the modules, declarations and axioms. Palomar
     replaces the Challenge module name with the per-run alias, drops the
     submitter's `enable_nanoda` (a switch whose value never mattered here) and
-    registers the two bundled external kernels itself.
+    registers the external kernels itself (none: the independent checkers
+    replay the export separately).
     """
     config = load_comparator_config(source)
     challenge_module = protected_challenge_module(config)
@@ -5347,47 +5361,153 @@ def tool_digests(tools: dict[str, Path], bwrap: Path) -> dict[str, str]:
 
 def protected_kernels(tools: dict[str, Path]) -> dict[str, list[str]]:
     """The external kernels the protected configuration registers, by name."""
-    kernels = {name: [str(tools[binary])] for name, binary in PROTECTED_KERNELS}
-    kernels["con-ron"].append(f"--jobs={CON_RON_JOBS}")
-    return kernels
+    return {name: [str(tools[binary])] for name, binary in PROTECTED_KERNELS}
 
 
-def replay_con_ron(
-    *, binary: Path, solution_export: Path, scratch: Path, lean_prefix: Path,
+def _remaining_seconds() -> float | None:
+    if _EXECUTION_DEADLINE is None:
+        return None
+    return _EXECUTION_DEADLINE - _MONOTONIC()
+
+
+def con_ron_budget() -> int:
+    """con-ron's cap: its own limit, and never more than half of what is left.
+
+    Whatever con-ron does not use stays available to con-leche, so a con-ron
+    that runs out of time always leaves con-leche at least as long.
+    """
+    remaining = _remaining_seconds()
+    if remaining is None:
+        return CON_RON_REPLAY_SECONDS
+    return max(0, min(CON_RON_REPLAY_SECONDS, int((remaining - REPORT_RESERVE_SECONDS) // 2)))
+
+
+def _replay_executable_paths(binary: Path, lean_prefix: Path) -> list[Path]:
+    return sorted({binary.resolve(), lean_prefix, *(
+        path.resolve() for path in (
+            Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"),
+            Path("/run/current-system/sw"), Path("/nix/store"),
+        ) if path.exists()
+    )})
+
+
+def replay_checker(
+    name: str, *, binary: Path, solution_export: Path, scratch: Path, lean_prefix: Path,
     environment: dict[str, str], tools: dict[Path, str], timeout: int,
 ) -> dict[str, Any]:
-    """Replay only the protected export after mandatory Lean/NanoDa acceptance.
+    """Replay the protected export with con-ron or con-leche in its own sandbox.
 
     This process has no candidate sources, writable paths or nested namespace
-    permission. Its own capacity failure can decline; a mandatory phase's
-    resource failure must still leave verification inconclusive.
+    permission. Running out of time or memory is the checker's capacity
+    failure (`declined`), never a verdict; a mandatory phase's resource
+    failure must still leave verification inconclusive.
     """
-    from scripts.kernel_outcomes import con_ron_outcome
+    from scripts.kernel_outcomes import checker_outcome
 
     scratch.mkdir(parents=True)
     argv = [str(binary), f"--jobs={CON_RON_JOBS}", "--verified", str(solution_export)]
     try:
-        if _EXECUTION_DEADLINE is not None:
-            timeout = min(timeout, int(_EXECUTION_DEADLINE - _MONOTONIC()) - 60)
+        remaining = _remaining_seconds()
+        if remaining is not None:
+            timeout = min(timeout, int(remaining) - REPORT_RESERVE_SECONDS)
         if timeout < 1:
             raise subprocess.TimeoutExpired(argv, timeout)
         proc = sandboxed_run(
             argv, cwd=scratch,
-            environment={name: environment[name] for name in ("LANG", "LC_ALL") if name in environment},
+            environment={key: environment[key] for key in ("LANG", "LC_ALL") if key in environment},
             writable_directories=[], readable_paths=[solution_export.resolve(), *system_readable_paths()],
-            executable_paths=sorted({binary.resolve(), lean_prefix, *(
-                path.resolve() for path in (
-                    Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"),
-                    Path("/run/current-system/sw"), Path("/nix/store"),
-                ) if path.exists()
-            )}), tools=tools,
+            executable_paths=_replay_executable_paths(binary, lean_prefix), tools=tools,
             timeout=timeout, check=False,
         )
-        result = con_ron_outcome(proc.returncode, proc.stdout, proc.stderr)
+        result = checker_outcome(name, proc.returncode, proc.stdout, proc.stderr)
     except (subprocess.TimeoutExpired, ResourceExhausted) as error:
-        result = {"name": "con-ron", "status": "declined", "reason": "capacity",
+        result = {"name": name, "status": "declined", "reason": "capacity",
                   "exit_code": None, "detail": str(error)[:2000]}
     result["argv"] = argv[:-1]
+    result["budget_seconds"] = max(0, timeout)
+    return result
+
+
+def replay_con_ron(**kwargs: Any) -> dict[str, Any]:
+    return replay_checker("con-ron", **kwargs)
+
+
+def second_kernel(
+    *, checkers: dict[str, Path], solution_export: Path, scratch: Path, lean_prefix: Path,
+    environment: dict[str, str], tools: dict[Path, str],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """con-ron's verdict, or con-leche's when con-ron cannot decide.
+
+    Returns the deciding attempt and every attempt made. A con-ron rejection
+    is final: con-leche never overrides a rejection, only a non-verdict.
+    """
+    con_ron = replay_checker(
+        "con-ron", binary=checkers["con-ron"], solution_export=solution_export,
+        scratch=scratch / "con-ron", lean_prefix=lean_prefix, environment=environment,
+        tools=tools, timeout=con_ron_budget(),
+    )
+    if con_ron["status"] in {"accepted", "rejected"}:
+        return con_ron, [con_ron]
+    con_leche = replay_checker(
+        "con-leche", binary=checkers["con-leche"], solution_export=solution_export,
+        scratch=scratch / "con-leche", lean_prefix=lean_prefix, environment=environment,
+        tools=tools, timeout=CON_LECHE_REPLAY_SECONDS,
+    )
+    return con_leche, [con_ron, con_leche]
+
+
+def replay_nanoda(
+    *, binary: Path, solution_export: Path, scratch: Path, lean_prefix: Path,
+    environment: dict[str, str], tools: dict[Path, str], permitted_axioms: list[str],
+    timeout: int = NANODA_SECONDS,
+) -> dict[str, Any]:
+    """Run NanoDa, advisory, on the protected export under its own time and memory caps.
+
+    The configuration is the one `lake comparator` wrote for NanoDa. Running
+    out of time or memory, or a recognised NanoDa size limit or stack
+    overflow, is reported as `failed`: NanoDa could not check the proof.
+    """
+    from scripts.kernel_outcomes import nanoda_outcome
+
+    scratch.mkdir(parents=True)
+    config = scratch / "nanoda.json"
+    write_json(config, {
+        "use_stdin": False,
+        "export_file_path": str(solution_export.resolve()),
+        "permitted_axioms": list(permitted_axioms),
+        "unpermitted_axiom_hard_error": False,
+        "num_threads": NANODA_THREADS,
+        "nat_extension": True,
+        "string_extension": True,
+    })
+    argv = [str(binary), str(config.resolve())]
+    try:
+        remaining = _remaining_seconds()
+        if remaining is not None:
+            timeout = min(timeout, int(remaining) - REPORT_RESERVE_SECONDS)
+        if timeout < 60:
+            result = {"name": "nanoda", "status": "skipped", "reason": "no-time-left",
+                      "exit_code": None, "detail": ""}
+        else:
+            memory = effective_memory_bytes() * NANODA_MEMORY_PERCENT // 100
+            proc = sandboxed_run(
+                argv, cwd=scratch,
+                environment={
+                    "RUST_BACKTRACE": "0",
+                    **{key: environment[key] for key in ("LANG", "LC_ALL") if key in environment},
+                },
+                writable_directories=[],
+                readable_paths=[solution_export.resolve(), config.resolve(), *system_readable_paths()],
+                executable_paths=_replay_executable_paths(binary, lean_prefix),
+                tools={**tools, config.resolve(): sha256(config)},
+                timeout=timeout, check=False,
+                resource_properties=("MemoryHigh=infinity", f"MemoryMax={memory}"),
+            )
+            result = nanoda_outcome(proc.returncode, proc.stdout, proc.stderr)
+    except (subprocess.TimeoutExpired, ResourceExhausted) as error:
+        result = {"name": "nanoda", "status": "failed", "reason": "capacity",
+                  "exit_code": None, "detail": str(error)[:2000]}
+    result["argv"] = argv[:1]
     result["budget_seconds"] = max(0, timeout)
     return result
 
@@ -5714,7 +5834,8 @@ def comparator_preflight(
     executable_paths: list[Path],
     tools: dict[Path, str],
     timeout: int,
-    con_ron_binary: Path | None = None,
+    checkers: dict[str, Path] | None = None,
+    nanoda_binary: Path | None = None,
 ) -> None:
     """Prove the judge pipeline on this runner before any candidate code runs.
 
@@ -5854,20 +5975,32 @@ def comparator_preflight(
             COMPARATOR_LEAN_KERNEL not in COMPARATOR_KERNEL_REJECTED_RE.findall(log)
         ):
             raise failure("an ill-typed proof was not refused by Lean's kernel", log)
-    # An advisory checker must still accept the positive control and reject
-    # the ill-typed negative control. A broken or incompatible executable must
-    # never silently decline every real submission.
+    # Each second-kernel checker, and the advisory NanoDa, must accept the
+    # positive control and reject the ill-typed negative control. A broken or
+    # incompatible executable must never silently decline, or fail on, every
+    # real submission.
+    checkers = checkers or {name: lean_prefix / "bin" / name for name in ("con-ron", "con-leche")}
     for solution, expected in (("PalomarPreflightSolution", "accepted"),
                                ("PalomarPreflightIllTyped", "rejected")):
         exported = exports / f"{solution}.export"
-        replay = replay_con_ron(
-            binary=con_ron_binary or lean_prefix / "bin" / "con-ron", solution_export=exported,
-            scratch=root / f"con-ron-{solution}", lean_prefix=lean_prefix,
-            environment=environment, tools={**tools, exported.resolve(): sha256(exported)},
-            timeout=min(timeout, CON_RON_REPLAY_SECONDS),
+        control_tools = {**tools, exported.resolve(): sha256(exported)}
+        for name in ("con-ron", "con-leche"):
+            replay = replay_checker(
+                name, binary=checkers[name], solution_export=exported,
+                scratch=root / f"{name}-{solution}", lean_prefix=lean_prefix,
+                environment=environment, tools=control_tools,
+                timeout=min(timeout, CON_RON_REPLAY_SECONDS),
+            )
+            if replay["status"] != expected:
+                raise failure(f"{name} control expected {expected}, got {replay['status']}", replay["detail"])
+        advisory = replay_nanoda(
+            binary=nanoda_binary or lean_prefix / "bin" / "nanoda_bin", solution_export=exported,
+            scratch=root / f"nanoda-{solution}", lean_prefix=lean_prefix,
+            environment=environment, tools=control_tools,
+            permitted_axioms=sorted(STANDARD_AXIOMS), timeout=min(timeout, NANODA_SECONDS),
         )
-        if replay["status"] != expected:
-            raise failure(f"con-ron control expected {expected}, got {replay['status']}", replay["detail"])
+        if advisory["status"] != expected:
+            raise failure(f"nanoda control expected {expected}, got {advisory['status']}", advisory["detail"])
 
 
 def protected_lean_path(
@@ -6197,16 +6330,23 @@ def execute(args: argparse.Namespace) -> int:
         bundled = toolchain_tools(lean_prefix)
         if bundled["lean"] != lean or bundled["lake"] != lake:
             raise VerificationError("the Lean and Lake on PATH are not the selected toolchain's")
-        from scripts.checker_updates import materialize_checker
+        from scripts.checker_updates import bundled_checkers, materialize_checkers
 
-        bundled["con-ron"], report["con_ron_checker"] = materialize_checker(
-            report["lean_toolchain"], bundled["con-ron"], work / "trusted-checker-update"
+        checkers, provenance = materialize_checkers(
+            report["lean_toolchain"],
+            {**bundled_checkers(lean_prefix), "con-ron": bundled["con-ron"]},
+            work / "trusted-checker-update",
         )
+        bundled["con-ron"] = checkers["con-ron"]
+        report["con_ron_checker"] = provenance["con-ron"]
+        report["con_leche_checker"] = {
+            **provenance["con-leche"], "executable_sha256": sha256(checkers["con-leche"]),
+        }
         leanexport = bundled["leanexport"]
-        # Lean's native kernel and NanoDa are mandatory. Replay con-ron only
-        # after that comparison succeeds, so a support/capacity decline cannot
-        # prevent the mandatory kernels from establishing their verdicts.
-        kernels = {name: argv for name, argv in protected_kernels(bundled).items() if name != "con-ron"}
+        # Lean's kernel judges inside `lake comparator`. The second kernel
+        # (con-ron, or con-leche when con-ron cannot decide) and the advisory
+        # NanoDa replay the same protected export afterwards.
+        kernels = protected_kernels(bundled)
         primitives = primitive_targets(lean_prefix)
         report["tool_digests"] = tool_digests(bundled, bwrap)
         report["kernels"] = []
@@ -6346,7 +6486,8 @@ def execute(args: argparse.Namespace) -> int:
             lean_prefix=lean_prefix,
             bwrap=bwrap,
             kernels=kernels,
-            con_ron_binary=bundled["con-ron"],
+            checkers=checkers,
+            nanoda_binary=bundled["nanoda_bin"],
             primitives=primitives,
             environment=env,
             executable_paths=executable_paths,
@@ -6713,29 +6854,74 @@ def execute(args: argparse.Namespace) -> int:
             return stop(verdict, "comparator")
 
         accepted = [{"name": name, "argv": argv} for name, argv in kernels.items()]
-        report["stage"] = "con-ron"
+        report["stage"] = "second-kernel"
         guarded_write()
-        replay = replay_con_ron(
-            binary=bundled["con-ron"], solution_export=solution_export,
-            scratch=work / "con-ron-replay", lean_prefix=lean_prefix,
-            environment=env, tools=tools, timeout=CON_RON_REPLAY_SECONDS,
+        decided, attempts = second_kernel(
+            checkers=checkers, solution_export=solution_export,
+            scratch=work / "second-kernel", lean_prefix=lean_prefix,
+            environment=env, tools=tools,
         )
-        report["kernel_attempts"] = [replay]
-        if replay["status"] == "accepted":
-            accepted.append({"name": "con-ron", "argv": replay["argv"]})
-        elif replay["status"] == "declined":
-            warning = f"con-ron declined ({replay['reason']}); mandatory Lean and NanoDa checks passed."
+        report["kernel_attempts"] = attempts
+        if len(attempts) > 1:
+            first = attempts[0]
+            warning = (
+                f"con-ron could not decide ({first['status']}: {first['reason']}); "
+                f"con-leche decided instead ({decided['status']})."
+            )
             report["warnings"].append(warning)
             print(f"::warning::{warning} Bounded checker evidence is in kernel_attempts.", flush=True)
-        else:
+        if decided["status"] == "rejected":
             return stop(VerificationError(
-                "con-ron rejected the export or stopped without a recognized support/capacity decline",
-                code="palomar.kernel_disagreement", owner="palomar", detail=replay["detail"],
+                f"{decided['name']} rejected the proof that Lean's kernel accepted",
+                code="palomar.kernel_disagreement", owner="palomar", detail=decided["detail"],
                 next_action=(
-                    "Palomar must inspect the checker evidence; do not change the submitted repository."
+                    "Do not change the repository. Palomar must examine the checker evidence; "
+                    "retrying the same commit gives the same result."
                 ),
                 retryable=False,
-            ), "con-ron")
+            ), "second-kernel")
+        if decided["status"] != "accepted":
+            return stop(VerificationError(
+                "neither con-ron nor con-leche could decide the proof "
+                f"(con-ron: {attempts[0]['reason']}; con-leche: {decided['reason']})",
+                code="palomar.second_kernel_inconclusive", owner="palomar", detail=decided["detail"],
+                next_action=(
+                    "Do not change the repository. Palomar must examine the checker evidence; "
+                    "retrying on the same execution profile gives the same result."
+                ),
+                retryable=False,
+            ), "second-kernel")
+        accepted.append({"name": decided["name"], "argv": decided["argv"]})
+
+        report["stage"] = "nanoda"
+        guarded_write()
+        advisory = replay_nanoda(
+            binary=bundled["nanoda_bin"], solution_export=solution_export,
+            scratch=work / "nanoda", lean_prefix=lean_prefix, environment=env, tools=tools,
+            permitted_axioms=protected_config["permitted_axioms"],
+        )
+        report["kernel_attempts"].append(advisory)
+        if advisory["status"] == "accepted":
+            accepted.append({"name": "nanoda", "argv": advisory["argv"]})
+        elif advisory["status"] == "rejected":
+            return stop(VerificationError(
+                "NanoDa rejected the proof that Lean's kernel and "
+                f"{decided['name']} accepted",
+                code="palomar.kernel_disagreement", owner="palomar", detail=advisory["detail"],
+                next_action=(
+                    "Do not change the repository. Palomar must examine the checker evidence; "
+                    "retrying the same commit gives the same result."
+                ),
+                retryable=False,
+            ), "nanoda")
+        else:
+            warning = (
+                f"advisory NanoDa could not check the proof ({advisory['status']}: "
+                f"{advisory['reason']}); this is not a rejection, and retrying will not change it. "
+                f"Lean's kernel and {decided['name']} accepted."
+            )
+            report["warnings"].append(warning)
+            print(f"::warning::{warning} Bounded checker evidence is in kernel_attempts.", flush=True)
         report["kernels"] = accepted
 
         report["status"] = "pass"
