@@ -37,7 +37,6 @@ from scripts import (  # noqa: E402
     confidential_source,
     seccomp_filter,
     submission_contract,
-    verso_toolchains,
 )
 from scripts.orcid_validation import validate_records as validate_orcid_records  # noqa: E402
 from scripts.source_requirements import inspect_lean_sources, lean_source_files  # noqa: E402
@@ -273,18 +272,6 @@ def toolchain_commit(toolchain: str) -> str:
     with the digests of the installed binaries.
     """
     return resolve_release_commit("leanprover/lean4", supported_toolchain(toolchain))
-
-
-def require_renderable_toolchain(toolchain: str, mode: str) -> None:
-    """Refuse a new submission whose Challenge Palomar would not render.
-
-    Palomar renders only the Lean versions in verso-toolchains.json, so a new
-    submission on any other is refused here rather than after review. A
-    Registry correction keeps its baseline's rendering and is never rendered
-    again, so it may stay on its baseline's toolchain.
-    """
-    if mode != "correction":
-        verso_toolchains.render_entry(toolchain)
 
 
 LICENSE_FILE_RE = re.compile(
@@ -1598,7 +1585,6 @@ def prepare(args: argparse.Namespace) -> int:
                 )
             toolchain = toolchain_path.read_text(encoding="utf-8").strip()
             lean4_commit = toolchain_commit(toolchain)
-            require_renderable_toolchain(toolchain, mode)
         except Exception as error:  # independent preflight group
             add_issue("toolchain", error)
 

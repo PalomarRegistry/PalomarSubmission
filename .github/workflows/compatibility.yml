@@ -185,13 +185,9 @@ jobs:
             --bwrap "$PALOMAR_BWRAP" \
             --work-dir "$RUNNER_TEMP/palomar-compatibility"
       - name: Exercise the real configured-module renderer
-        # Rendering supports only the Lean versions in verso-toolchains.json,
-        # which the verification floor above may predate, so this renders the
-        # same Challenge from a fixture on a supported version.
         run: |
-          "$HOME/.elan/bin/elan" toolchain install "$(tr -d '\r\n' < pipeline/tests/fixtures/render-cslib/lean-toolchain)"
           python pipeline/scripts/smoke_render_module_identity.py \
-            --source pipeline/tests/fixtures/render-cslib \
+            --source pipeline/tests/fixtures/cold-cslib \
             --bwrap "$PALOMAR_BWRAP" \
             --work-dir "$RUNNER_TEMP/palomar-render-module" \
             --renderer-commit "${{ github.sha }}" \

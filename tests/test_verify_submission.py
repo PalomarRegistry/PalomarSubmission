@@ -1419,19 +1419,6 @@ class VerifySubmissionTests(unittest.TestCase):
             verifier.toolchain_commit("leanprover/lean4:v4.34.0")
         self.assertEqual(raised.exception.code, "toolchain.unsupported")
 
-    def test_a_new_submission_must_use_a_lean_version_palomar_renders(self):
-        # v4.35.0-rc2 is at the verification floor but outside the render window.
-        for mode in ("preflight", "full"):
-            with self.subTest(mode=mode):
-                with self.assertRaises(VerificationError) as raised:
-                    verifier.require_renderable_toolchain("leanprover/lean4:v4.35.0-rc2", mode)
-                self.assertEqual(raised.exception.code, "toolchain.render_unsupported")
-                self.assertEqual(raised.exception.owner, "submitter")
-                self.assertEqual(raised.exception.path, "lean-toolchain")
-                verifier.require_renderable_toolchain("leanprover/lean4:v4.36.0", mode)
-        # A Registry correction is never rendered again.
-        verifier.require_renderable_toolchain("leanprover/lean4:v4.35.0-rc2", "correction")
-
     def test_module_resolution_uses_lake_source_roots_but_stays_in_project(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1946,7 +1933,7 @@ review:
             fixture = root / "fixture"
             fixture.mkdir()
             (fixture / "lakefile.toml").write_text('name = "Example"\n')
-            (fixture / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+            (fixture / "lean-toolchain").write_text("leanprover/lean4:v4.35.0-rc2\n")
             (fixture / "LICENSE").write_text("Apache License Version 2.0\n")
             (fixture / "formalization.yaml").write_text(
                 """\
@@ -2076,7 +2063,7 @@ review:
             fixture = root / "fixture"
             fixture.mkdir()
             (fixture / "lakefile.toml").write_text('name = "Example"\n')
-            (fixture / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+            (fixture / "lean-toolchain").write_text("leanprover/lean4:v4.35.0-rc2\n")
             (fixture / "LICENSE").write_text("Apache License Version 2.0\n")
             (fixture / "formalization.yaml").write_text(
                 """\

@@ -109,9 +109,83 @@ jobs:
       - name: Lint Python
         run: python -m ruff check .
 
+  verso_entries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11.18"
+      - name: List the pinned Verso fork commits
+        id: matrix
+        run: echo "matrix=$(python scripts/verso_toolchains.py matrix)" >> "$GITHUB_OUTPUT"
+
+  verso_fixtures:
+    # Every pinned commit, in the window or kept outside it, must still build
+    # and render the fork's fixtures for the fixes its entry lists.
+    needs: verso_entries
+    name: verso_fixtures (${{ matrix.tag }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.verso_entries.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: submission
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PalomarRegistry/verso
+          ref: palomar-ci
+          path: fixtures
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PalomarRegistry/verso
+          ref: ${{ matrix.commit }}
+          path: verso
+          persist-credentials: false
+      - name: Install pinned elan
+        run: |
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/elan.tar.gz" \
+            https://github.com/leanprover/elan/releases/download/v4.2.3/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo "df0b2b3a439961ffcbb3985214365ffe40f49bc871df04dff268c7d8e21ca8b2  $RUNNER_TEMP/elan.tar.gz" \
+            | sha256sum --check
+          mkdir "$RUNNER_TEMP/elan"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP/elan"
+          "$RUNNER_TEMP/elan/elan-init" -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Render the fork's fixtures for the fixes this entry lists
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          python3 fixtures/scripts/render_fixtures.py --verso verso --work "$RUNNER_TEMP/fixtures" \
+            --manifest submission/verso-toolchains.json --tag "$TAG"
+
   test:
+    # Required: so it fails, rather than being skipped, when a pinned Verso
+    # commit no longer builds or renders its fixtures.
+    needs: verso_fixtures
+    if: always()
     runs-on: ubuntu-24.04
     steps:
+      - name: Require every pinned Verso commit to render its fixtures
+        env:
+          RESULT: ${{ needs.verso_fixtures.result }}
+        run: test "$RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -129,9 +203,22 @@ jobs:
           python -m py_compile scripts/*.py tests/*.py
           PALOMAR_TEST_LICENSEE="$(command -v bundle)" python -m unittest discover -v
       - name: Check verso-toolchains.json against the support window and the Verso fork
-        # Fails when the computed Lean versions differ from the manifest, or a
-        # pinned commit lacks a required Verso fix. Reads Git only; no API quota.
-        run: python scripts/verso_toolchains.py check
+        # Fails when the computed window differs from the manifest's, a window
+        # commit lacks a required Verso fix, a fork branch has no entry, or an
+        # entry or fix the base commit records was removed: branches are never
+        # retired. Reads Git only; no API quota.
+        env:
+          BASELINE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -- check
+          if [ -n "$BASELINE" ] && [ "$BASELINE" != 0000000000000000000000000000000000000000 ]; then
+            git fetch --quiet --depth=1 origin "$BASELINE"
+            if git cat-file -e "$BASELINE:verso-toolchains.json" 2>/dev/null; then
+              git show "$BASELINE:verso-toolchains.json" > "$RUNNER_TEMP/baseline-verso-toolchains.json"
+              set -- "$@" --baseline "$RUNNER_TEMP/baseline-verso-toolchains.json"
+            fi
+          fi
+          python scripts/verso_toolchains.py "$@"
       - name: Match the current PalomarTemplate authoring contracts
         run: |
           curl --fail --location --retry 3 --retry-all-errors \

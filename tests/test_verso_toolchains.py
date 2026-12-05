@@ -9,6 +9,7 @@ from scripts import verso_toolchains
 from scripts.verso_toolchains import (
     ManifestError,
     Repository,
+    baseline_problems,
     compute_window,
     load_manifest,
     manifest_problems,
@@ -56,19 +57,28 @@ class WindowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a Lean release"):
             compute_window(self.TAGS, {"Tau Ceti main": "leanprover/lean4:nightly-2026-12-01"})
 
-    def test_differences_from_the_manifest_are_named(self):
+    def test_differences_from_the_manifests_window_are_named(self):
         manifest = load_manifest()
-        window = {tag: ["listed"] for tag in manifest["toolchains"]}
+        window = {tag: ["listed"] for tag in manifest["window"]}
         self.assertEqual(window_problems(manifest, window), [])
-        newest = verso_toolchains.supported_tags(manifest)[-1]
-        oldest = verso_toolchains.supported_tags(manifest)[0]
+        newest = manifest["window"][-1]
+        oldest = manifest["window"][0]
         del window[oldest]
         window["v99.0.0"] = ["the most recent Lean release candidate"]
         problems = window_problems(manifest, window)
         self.assertEqual(len(problems), 2)
         self.assertIn("v99.0.0 is in the support window", problems[0])
-        self.assertIn(f"{oldest} is in the manifest but no longer", problems[1])
+        self.assertIn("has no entry in toolchains", problems[0])
+        self.assertIn(f"{oldest} has left the support window", problems[1])
+        self.assertIn("keep its toolchains entry", problems[1])
         self.assertNotIn(newest, " ".join(problems))
+
+    def test_entries_outside_the_window_are_kept(self):
+        manifest = load_manifest()
+        kept = set(manifest["toolchains"]) - set(manifest["window"])
+        self.assertTrue(kept)
+        window = {tag: ["listed"] for tag in manifest["window"]}
+        self.assertEqual(window_problems(manifest, window), [])
 
 
 class ManifestTests(unittest.TestCase):
@@ -97,6 +107,13 @@ class ManifestTests(unittest.TestCase):
             "other branch": lambda m: m["toolchains"][tag].update(branch="main"),
             "unrelated base": lambda m: m["toolchains"][tag].update(base_tag="v4.30.0"),
             "short commit": lambda m: m["toolchains"][tag].update(commit="5136a4b2"),
+            "unknown fix": lambda m: m["toolchains"][tag].update(fixes=["0" * 40]),
+            "repeated fix": lambda m: m["toolchains"][tag]["fixes"].append(
+                m["toolchains"][tag]["fixes"][0]
+            ),
+            "window without entry": lambda m: m["window"].append("v99.0.0"),
+            "unordered window": lambda m: m["window"].reverse(),
+            "empty window": lambda m: m.update(window=[]),
             "not a release": lambda m: m["toolchains"].update(
                 {"nightly-2026-12-01": m["toolchains"][tag]}
             ),
@@ -119,13 +136,56 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ManifestError):
             load_manifest(self.write(value))
 
-    def test_ci_render_fixtures_use_a_supported_lean_version(self):
-        """CI renders these, so they move with the window."""
-        supported = load_manifest()["toolchains"]
-        for fixture in ("reusable-preflight", "render-cslib"):
-            with self.subTest(fixture):
-                toolchain = (ROOT / "tests" / "fixtures" / fixture / "lean-toolchain").read_text()
-                self.assertIn(verso_toolchains.toolchain_tag(toolchain), supported)
+    def test_ci_renders_a_fixture_with_the_fork(self):
+        """The reusable render fixture exercises a pinned fork commit."""
+        toolchain = (ROOT / "tests" / "fixtures" / "reusable-preflight" / "lean-toolchain").read_text()
+        self.assertIn(verso_toolchains.toolchain_tag(toolchain), load_manifest()["toolchains"])
+
+    def test_the_ci_matrix_has_every_entry(self):
+        manifest = load_manifest()
+        matrix = verso_toolchains.ci_matrix(manifest)
+        self.assertEqual([item["tag"] for item in matrix], verso_toolchains.supported_tags(manifest))
+        self.assertEqual(
+            [item["commit"] for item in matrix],
+            [manifest["toolchains"][item["tag"]]["commit"] for item in matrix],
+        )
+
+
+class BaselineTests(unittest.TestCase):
+    """Branches are never retired, and a version only gains fixes."""
+
+    def test_the_same_manifest_has_no_problems(self):
+        manifest = load_manifest()
+        self.assertEqual(baseline_problems(manifest, copy.deepcopy(manifest)), [])
+
+    def test_a_first_manifest_has_no_baseline(self):
+        self.assertEqual(baseline_problems(load_manifest(), {}), [])
+
+    def test_a_removed_entry_is_reported(self):
+        baseline = load_manifest()
+        manifest = copy.deepcopy(baseline)
+        tag = verso_toolchains.supported_tags(manifest)[0]
+        del manifest["toolchains"][tag]
+        problems = baseline_problems(manifest, baseline)
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"{tag} was removed", problems[0])
+
+    def test_a_dropped_fix_is_reported_and_an_added_one_is_not(self):
+        baseline = load_manifest()
+        tag = verso_toolchains.supported_tags(baseline)[0]
+        manifest = copy.deepcopy(baseline)
+        dropped = manifest["toolchains"][tag]["fixes"].pop()
+        problems = baseline_problems(manifest, baseline)
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"upstream {dropped[:12]} was dropped", problems[0])
+        self.assertEqual(baseline_problems(baseline, manifest), [])
+
+    def test_a_moved_branch_is_reported(self):
+        baseline = load_manifest()
+        tag = verso_toolchains.supported_tags(baseline)[0]
+        manifest = copy.deepcopy(baseline)
+        manifest["toolchains"][tag]["branch"] = "palomar/elsewhere"
+        self.assertIn("branch changed", baseline_problems(manifest, baseline)[0])
 
 
 def git(cwd, *argv):
@@ -167,9 +227,10 @@ class ForkTests(unittest.TestCase):
         self.repository.path.mkdir()
         self.root = root
 
-    def manifest(self, fixes):
+    def manifest(self, fixes, *, listed=None, window=("v4.40.0",)):
         commit = git(self.fork, "rev-parse", "HEAD")
         return {
+            "window": list(window),
             "required_fixes": [
                 {"commit": fix, "pull_request": number, "summary": f"fix {number}"}
                 for number, fix in enumerate(fixes, start=1)
@@ -180,23 +241,47 @@ class ForkTests(unittest.TestCase):
                     "base_tag": "v4.40.0",
                     "base_commit": self.base,
                     "commit": commit,
+                    "fixes": list(fixes if listed is None else listed),
                 }
             },
         }
 
-    def check(self, fixes):
+    def check(self, fixes, **kwargs):
         verso_toolchains.fetch_repositories(self.repository.path, str(self.fork), str(self.upstream))
-        return manifest_problems(self.manifest(fixes), self.repository)
+        return manifest_problems(self.manifest(fixes, **kwargs), self.repository)
 
     def test_a_cherry_picked_fix_is_found_by_its_trailer(self):
         problems, evidence = self.check([self.fix_a])
         self.assertEqual(problems, [])
         self.assertIn("verso#1 cherry-picked as", evidence[0])
 
-    def test_a_missing_fix_is_reported(self):
-        problems, _ = self.check([self.fix_a, self.fix_b])
+    def test_a_missing_fix_is_reported_in_the_window(self):
+        problems, _ = self.check([self.fix_a, self.fix_b], listed=[self.fix_a])
         self.assertEqual(len(problems), 1)
         self.assertIn(f"palomar/v4.40.0 lacks upstream {self.fix_b[:12]}", problems[0])
+
+    def test_outside_the_window_a_branch_keeps_the_fixes_it_has(self):
+        git(self.upstream, "tag", "v4.41.0", self.fix_b)
+        problems, evidence = self.check([self.fix_a, self.fix_b], listed=[self.fix_a], window=())
+        self.assertEqual(problems, [])
+        self.assertIn("outside the window, kept", evidence[0])
+
+    def test_outside_the_window_listed_fixes_must_be_there(self):
+        problems, _ = self.check([self.fix_a, self.fix_b], window=())
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"its fixes list upstream {self.fix_b[:12]}", problems[0])
+
+    def test_a_contained_fix_must_be_listed(self):
+        problems, _ = self.check([self.fix_a], listed=[])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("but its fixes do not list it", problems[0])
+
+    def test_a_fork_branch_without_an_entry_is_reported(self):
+        git(self.fork, "branch", "palomar/v4.39.0", "v4.40.0")
+        problems, _ = self.check([self.fix_a])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("the fork has palomar/v4.39.0", problems[0])
+        self.assertIn("never retired", problems[0])
 
     def test_a_fix_in_the_release_needs_no_cherry_pick(self):
         git(self.upstream, "tag", "v4.41.0", self.fix_b)
@@ -209,8 +294,11 @@ class ForkTests(unittest.TestCase):
                 "base_tag": "v4.41.0",
                 "base_commit": self.fix_b,
                 "commit": self.fix_b,
+                "fixes": [self.fix_a, self.fix_b],
             }
         }
+        manifest["window"] = ["v4.41.0"]
+        git(self.fork, "branch", "-D", "palomar/v4.40.0")
         # The fork's lean-toolchain still names v4.40.0, which is reported too.
         verso_toolchains.fetch_repositories(self.repository.path, str(self.fork), str(self.upstream))
         problems, evidence = manifest_problems(manifest, self.repository)

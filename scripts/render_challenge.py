@@ -62,9 +62,11 @@ from scripts.verify_submission import (  # noqa: E402
     now,
     package_checkout,
     parse_lean_header,
+    parse_lean_version,
     promote_staged_lake_state,
     require_protected_paths,
     reset_trusted_lake_state,
+    resolve_release_commit,
     resolve_repository_path,
     run,
     sandboxed_run,
@@ -73,6 +75,7 @@ from scripts.verify_submission import (  # noqa: E402
     stage_trusted_closure,
     system_readable_paths,
     tool_snapshot,
+    toolchain_release_tag,
     tree_size,
     validate_staged_lake_promotions,
     validate_trusted_source_snapshots,
@@ -81,10 +84,21 @@ from scripts.verify_submission import (  # noqa: E402
 )
 from scripts.workflow_inputs import run_repository as checked_run_repository  # noqa: E402
 
-# Challenges render with Palomar's Verso fork, at the commit that
-# verso-toolchains.json pins for the submission's toolchain: the upstream
-# release plus the required fixes it predates. No other Verso is built.
-VERSO_REPOSITORY = verso_toolchains.FORK_REPOSITORY
+# A toolchain that verso-toolchains.json lists renders with Palomar's Verso
+# fork at the pinned commit: the upstream release plus the required fixes it
+# has. Any other toolchain renders with the plain upstream Verso release, on a
+# best-effort basis.
+UPSTREAM_VERSO_REPOSITORY = verso_toolchains.UPSTREAM_REPOSITORY
+# Output that names a Verso bug a required fix addresses. On a toolchain
+# outside the window, Palomar does not guarantee the fix, so a render that
+# stops with one of these is the submitter's to move to a supported version.
+KNOWN_VERSO_BUG_SIGNATURES = (
+    (
+        "missing data file for module",
+        "verso#1043: a Challenge module's imports are loaded at the wrong level",
+    ),
+    ("Duplicate document ID", "verso#1071 or verso#1089: a docstring is given to the wrong declaration"),
+)
 # Only CI workflow changes separate these immutable revisions. Preserve the
 # submitted revision because Mathlib's cache checks shared-dependency pins.
 SOURCE_IDENTICAL_PLAUSIBLE_REVISIONS = frozenset({
@@ -911,17 +925,117 @@ def append_render_failure(report: dict[str, Any], error: BaseException) -> None:
             report["status"] = "fail"
 
 
-def toolchain_verso_commit(toolchain: str) -> str:
-    """The pinned Verso fork commit for this toolchain.
+def render_toolchain_tag(toolchain: str) -> str:
+    """Render accepted historical editions independently of today's intake floor.
 
-    verso-toolchains.json is the only source: a toolchain it does not list is
-    refused as the submitter's to change, never rendered with an unpatched
-    upstream release. The pinned commit is what gets recorded, so no mutable
+    Rendering does not admit or mechanically verify a submission. Registration
+    binds its result to the existing verified source and review; new intake
+    continues to use supported_toolchain and the current toolchains.json floor.
+    Lean 4.28 is the oldest renderer covered by the legacy compatibility path.
+    """
+    if parse_lean_version(toolchain, TOOLCHAIN_RE) < (4, 28, 0, 1, 0):
+        raise VerificationError(
+            f"Lean toolchain {toolchain} is older than the minimum historical renderer supports (v4.28.0)",
+            code="palomar.renderer_toolchain_unsupported",
+            owner="palomar",
+            next_action=(
+                "Palomar must arrange rendering for this historical edition; do not change its source."
+            ),
+        )
+    return toolchain_release_tag(toolchain)
+
+
+def toolchain_verso_commit(toolchain: str) -> str:
+    """The Verso commit this toolchain renders with.
+
+    A toolchain in verso-toolchains.json renders with its pinned Palomar fork
+    commit. Any other renders, on a best-effort basis, with the compatible
+    upstream Verso release: prefer an exact tag; a stable Lean patch release
+    may fall back to the release line's patch-zero Verso (its pinned fork
+    commit if it has one, else its upstream tag), whose source is then
+    rebuilt with the submission's exact toolchain; release candidates remain
+    exact. The resolved commit is what gets recorded, so no mutable
     branch or tag is part of the render report's provenance.
     """
     if TOOLCHAIN_RE.fullmatch(toolchain.strip()) is None:
         raise VerificationError(f"unsupported Lean toolchain: {toolchain!r}", code="toolchain.invalid")
-    return verso_toolchains.render_entry(toolchain)["commit"]
+    entry = verso_toolchains.pinned_entry(toolchain)
+    if entry is not None:
+        return entry["commit"]
+    tag = render_toolchain_tag(toolchain)
+    try:
+        return resolve_release_commit(UPSTREAM_VERSO_REPOSITORY, tag)
+    except VerificationError as error:
+        if error.code != "palomar.toolchain_release_missing":
+            raise
+        match = TOOLCHAIN_RE.fullmatch(toolchain.strip())
+        if match is None or match.group("rc") is not None or int(match.group("patch")) == 0:
+            raise
+        release_line_tag = f"v{match.group('major')}.{match.group('minor')}.0"
+        # The release line's own fork branch, when it has one, keeps its fixes.
+        release_line = verso_toolchains.pinned_entry(f"leanprover/lean4:{release_line_tag}")
+        if release_line is not None:
+            return release_line["commit"]
+        try:
+            return resolve_release_commit(UPSTREAM_VERSO_REPOSITORY, release_line_tag)
+        except VerificationError as fallback_error:
+            if fallback_error.code != "palomar.toolchain_release_missing":
+                raise
+            raise VerificationError(
+                f"{UPSTREAM_VERSO_REPOSITORY} has published neither {tag} nor "
+                f"{release_line_tag} for this Lean release line",
+                code="palomar.toolchain_release_missing",
+                owner="palomar",
+                next_action=(
+                    "Do not change the repository. Palomar must add support for this Lean release."
+                ),
+            ) from None
+
+
+def verso_repository(verso_commit: str) -> str:
+    """The repository holding a selected Verso commit: the fork for a pinned one."""
+    manifest = verso_toolchains.checked_manifest()
+    pinned = {entry["commit"] for entry in manifest["toolchains"].values()}
+    return verso_toolchains.FORK_REPOSITORY if verso_commit in pinned else UPSTREAM_VERSO_REPOSITORY
+
+
+def outside_window_verso_failure(toolchain: str, output: str) -> SubmitterRenderError | None:
+    """A known Verso bug on a toolchain whose fixes Palomar does not guarantee.
+
+    Palomar guarantees every required Verso fix only on the Lean versions in
+    the manifest's window. Elsewhere it renders with the plain upstream Verso
+    release, or with a kept fork branch that may lack newer fixes, and a
+    render that stops on a bug a required fix addresses will stop the same way
+    every time. That is the submitter's to resolve by moving to a supported
+    Lean version. Any other failure keeps its usual classification.
+    """
+    manifest = verso_toolchains.checked_manifest()
+    window = verso_toolchains.window_tags(manifest)
+    if verso_toolchains.toolchain_tag(toolchain) in window:
+        return None
+    bug = next((label for signature, label in KNOWN_VERSO_BUG_SIGNATURES if signature in output), None)
+    if bug is None:
+        return None
+    versions = ", ".join(window)
+    toolchain = toolchain.strip()
+    return SubmitterRenderError(
+        f"Verso stopped on a known bug that Lean {toolchain} has no fix for. "
+        f"Use a supported Lean version: {versions}",
+        code="toolchain.render_unsupported",
+        path="lean-toolchain",
+        detail=(
+            f"Rendering stopped on {bug}. Palomar renders each Challenge with a Verso built by "
+            "the submission's own Lean, and guarantees the fixes for known Verso bugs only on "
+            "the two most recent stable Lean releases, the most recent release candidate (unless "
+            "a stable release is as new), and the Lean versions of Mathlib master and Tau Ceti "
+            f"main. Lean {toolchain} renders on a best-effort basis without that guarantee."
+        ),
+        next_action=(
+            f"Update lean-toolchain to a supported Lean version ({versions}), update the "
+            "project's dependencies to match, commit the change, and make a new submission "
+            "using the new commit SHA."
+        ),
+    )
 
 
 def compatible_verso_toolchain(source_toolchain: str, verso_toolchain: str) -> bool:
@@ -1318,7 +1432,7 @@ def merge_renderer_manifest(
         add(package, inherited=True)
     add(
         {
-            "url": f"https://github.com/{VERSO_REPOSITORY}.git",
+            "url": f"https://github.com/{verso_repository(verso_commit)}.git",
             "type": "git",
             "subDir": None,
             "scope": "",
@@ -1365,7 +1479,7 @@ def trusted_lakefile(
     for package in [*direct, {
         "name": "verso",
         "type": "git",
-        "url": f"https://github.com/{VERSO_REPOSITORY}",
+        "url": f"https://github.com/{verso_repository(verso_commit)}",
         "rev": verso_commit,
     }]:
         if not isinstance(package, dict):
@@ -1535,7 +1649,7 @@ def prepare_workspace(
     )
     verso_probe = work / "verso-manifest"
     excluded_proof_packages: tuple[str, ...] = ()
-    clone_commit(f"https://github.com/{VERSO_REPOSITORY}", verso_commit, verso_probe)
+    clone_commit(f"https://github.com/{verso_repository(verso_commit)}", verso_commit, verso_probe)
     try:
         verso_toolchain = (verso_probe / "lean-toolchain").read_text(encoding="utf-8").strip()
         source_toolchain = source_toolchain_path.read_text(encoding="utf-8").strip()
@@ -3126,9 +3240,10 @@ def execute(args: argparse.Namespace) -> int:
             raise VerificationError(
                 "bubblewrap source tag does not match the release scripts/install_bwrap.sh builds"
             )
-        # The prepared report names the Verso to build; it must still be the
-        # commit verso-toolchains.json pins for this toolchain.
-        if prepared.verso_commit != toolchain_verso_commit(prepared.lean_toolchain):
+        # The prepared report names the Verso to build; for a listed toolchain
+        # it must still be the commit verso-toolchains.json pins.
+        pinned = verso_toolchains.pinned_entry(prepared.lean_toolchain)
+        if pinned is not None and prepared.verso_commit != pinned["commit"]:
             raise VerificationError(
                 "prepared Verso commit is not the one verso-toolchains.json pins",
                 code="palomar.renderer_toolchain_mismatch",
@@ -3312,7 +3427,9 @@ def execute(args: argparse.Namespace) -> int:
             check=False,
         )
         if literate.returncode:
-            raise literate_failure(literate)
+            raise outside_window_verso_failure(
+                prepared.lean_toolchain, literate.stdout + "\n" + literate.stderr
+            ) or literate_failure(literate)
         if tree_bytes(workspace / ".lake", stop_after=MAX_RENDER_WORK_BYTES) > MAX_RENDER_WORK_BYTES:
             raise VerificationError("render workspace exceeds the disk cap")
         validate_build_metadata_files(writable_files)
@@ -3373,14 +3490,15 @@ def execute(args: argparse.Namespace) -> int:
         raw_output.mkdir()
         report["stage"] = "verso-html"
         write_json(output, report)
-        sandboxed_run(
-            [
-                str(lake),
-                "exe",
-                "verso-html",
-                str(workspace / ".lake" / "build" / "literate"),
-                str(raw_output),
-            ],
+        html_command = [
+            str(lake),
+            "exe",
+            "verso-html",
+            str(workspace / ".lake" / "build" / "literate"),
+            str(raw_output),
+        ]
+        html_result = sandboxed_run(
+            html_command,
             cwd=workspace,
             environment=env,
             writable_directories=writable_directories,
@@ -3390,7 +3508,22 @@ def execute(args: argparse.Namespace) -> int:
             tools=tools,
             timeout=HTML_TIMEOUT_SECONDS,
             resource_properties=RESOURCE_PROPERTIES,
+            check=False,
         )
+        if html_result.returncode:
+            known_bug = outside_window_verso_failure(
+                prepared.lean_toolchain, html_result.stdout + "\n" + html_result.stderr
+            )
+            if known_bug is not None:
+                raise known_bug
+            detail = "\n".join(
+                f"{name}:\n{value.strip()[-3500:]}"
+                for name, value in (("stdout", html_result.stdout), ("stderr", html_result.stderr))
+                if value.strip()
+            )
+            raise VerificationError(
+                f"{' '.join(html_command[:3])} failed ({html_result.returncode}): {detail}"
+            )
 
         report["stage"] = "sanitize"
         write_json(output, report)

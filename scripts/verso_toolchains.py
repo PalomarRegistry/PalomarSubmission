@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
-"""Palomar's supported Lean versions for Challenge rendering, and their Verso.
+"""Palomar's Lean versions for Challenge rendering, and their pinned Verso.
 
 A Challenge is rendered with a Verso built by the submission's own Lean, so
-each supported toolchain needs its own Verso. ``verso-toolchains.json`` is the
-single source of truth: it maps each supported toolchain to a pinned commit on
-a ``palomar/<tag>`` branch of PalomarRegistry/verso, which is the upstream
-Verso release for that toolchain plus any ``required_fixes`` that the release
-predates, cherry-picked with ``git cherry-pick -x``. The renderer reads only
-this file and refuses any other toolchain.
+each Lean version needs its own Verso. ``verso-toolchains.json`` maps Lean
+versions to a pinned commit on a ``palomar/<tag>`` branch of
+PalomarRegistry/verso: the upstream Verso release for that version plus the
+``required_fixes`` it predates, cherry-picked with ``git cherry-pick -x``.
 
-The supported toolchains are a window computed from outside facts:
+The manifest's ``window`` lists the Lean versions with guaranteed fixes,
+computed from outside facts:
 
 - the two most recent stable Lean releases;
 - the most recent release candidate, unless a stable release is as new;
 - the toolchain of Mathlib master's ``lean-toolchain``;
 - the toolchain of Tau Ceti main's ``lean-toolchain``.
 
+Every window version has a branch carrying every required fix. Branches are
+never retired: a version that leaves the window keeps its entry and its
+branch, and keeps rendering with the fixes it has; only new required fixes
+stop being mandatory for it. Each entry's ``fixes`` lists exactly the required
+fixes its commit contains. A Lean version with no entry renders on the plain
+upstream Verso release, on a best-effort basis.
+
 ``window`` prints the window as it is today. ``check`` verifies that the
-manifest's toolchains are exactly the window and that each pinned fork commit
-contains every required fix, either in its upstream release or as a
-cherry-pick on top of it. Both read Git over HTTPS only, so they need no
-GitHub API quota.
+manifest's window is today's, that every window version contains every
+required fix, that each entry's ``fixes`` is exactly what its commit contains,
+that every ``palomar/*`` branch of the fork has an entry, and, given a
+baseline manifest, that no entry or recorded fix was removed. ``matrix`` prints
+the entries for CI to render the fork's fixtures with. ``window`` and
+``check`` read Git over HTTPS only, so they need no GitHub API quota.
 """
 
 from __future__ import annotations
@@ -55,9 +63,11 @@ TAG_RE = re.compile(
 )
 TOOLCHAIN_PREFIX = "leanprover/lean4:"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-MANIFEST_KEYS = {"schema_version", "repository", "upstream_repository", "required_fixes", "toolchains"}
+MANIFEST_KEYS = {
+    "schema_version", "repository", "upstream_repository", "window", "required_fixes", "toolchains",
+}
 FIX_KEYS = {"commit", "pull_request", "summary"}
-ENTRY_KEYS = {"branch", "base_tag", "base_commit", "commit"}
+ENTRY_KEYS = {"branch", "base_tag", "base_commit", "commit", "fixes"}
 
 
 class ManifestError(ValueError):
@@ -137,6 +147,19 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict[str, Any]:
         for key in ("base_commit", "commit"):
             if not isinstance(entry[key], str) or not SHA_RE.fullmatch(entry[key]):
                 raise ManifestError(f"{tag} {key} must be a full lowercase commit id")
+        listed = entry["fixes"]
+        if (
+            not isinstance(listed, list) or len(set(listed)) != len(listed)
+            or not all(isinstance(fix, str) and fix in seen for fix in listed)
+        ):
+            raise ManifestError(f"{tag} fixes must list distinct commits from required_fixes")
+    window = value["window"]
+    if (
+        not isinstance(window, list) or not window
+        or not all(isinstance(tag, str) and tag in toolchains for tag in window)
+        or window != sorted(set(window), key=version_key)
+    ):
+        raise ManifestError("window must list distinct toolchains entries in release order")
     return value
 
 
@@ -149,47 +172,34 @@ def patch_zero_fallback(tag: str, base_tag: str) -> bool:
 
 
 def supported_tags(manifest: dict[str, Any]) -> list[str]:
+    """Every Lean version with a pinned fork commit, in release order."""
     return sorted(manifest["toolchains"], key=version_key)
 
 
-def unsupported_toolchain_error(toolchain: str, supported: list[str]) -> VerificationError:
-    versions = ", ".join(supported)
-    return VerificationError(
-        f"Palomar renders Challenges only on supported Lean versions, and {toolchain} "
-        f"is not one of them. Use a supported Lean version: {versions}",
-        code="toolchain.render_unsupported",
-        path="lean-toolchain",
-        detail=(
-            "Palomar renders each Challenge with a Verso built by the submission's own Lean. "
-            "It supports the two most recent stable Lean releases, the most recent release "
-            "candidate (unless a stable release is as new), and the Lean versions of Mathlib "
-            "master and Tau Ceti main. Older versions age out as new releases appear."
-        ),
-        next_action=(
-            f"Update lean-toolchain to a supported Lean version ({versions}), update the "
-            "project's dependencies to match, commit the change, and make a new submission "
-            "using the new commit SHA."
-        ),
-    )
+def window_tags(manifest: dict[str, Any]) -> list[str]:
+    """The Lean versions whose renders get every required fix."""
+    return list(manifest["window"])
 
 
-def render_entry(toolchain: str, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The pinned Verso fork entry for a submitted toolchain, or a submitter refusal."""
+def checked_manifest() -> dict[str, Any]:
+    """The checked-in manifest; a broken one is Palomar's fault."""
+    try:
+        return load_manifest()
+    except ManifestError as error:
+        raise VerificationError(
+            str(error),
+            code="palomar.verso_manifest_invalid",
+            owner="palomar",
+            next_action="Do not change the repository; Palomar must repair verso-toolchains.json.",
+        ) from error
+
+
+def pinned_entry(toolchain: str, manifest: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The pinned Verso fork entry for a toolchain, or None for best-effort rendering."""
     if manifest is None:
-        try:
-            manifest = load_manifest()
-        except ManifestError as error:
-            raise VerificationError(
-                str(error),
-                code="palomar.verso_manifest_invalid",
-                owner="palomar",
-                next_action="Do not change the repository; Palomar must repair verso-toolchains.json.",
-            ) from error
+        manifest = checked_manifest()
     tag = toolchain_tag(toolchain)
-    entry = manifest["toolchains"].get(tag) if tag is not None else None
-    if entry is None:
-        raise unsupported_toolchain_error(toolchain.strip(), supported_tags(manifest))
-    return entry
+    return manifest["toolchains"].get(tag) if tag is not None else None
 
 
 # Computing the window.
@@ -308,18 +318,49 @@ def fix_evidence(
     return None
 
 
+def contained_fixes(
+    repository: Repository, fixes: list[dict[str, Any]], base: str, commit: str
+) -> dict[str, str]:
+    """Each required fix this fork commit contains, with how it contains it."""
+    carried = repository.git("rev-list", "--reverse", f"{base}..{commit}").stdout.split()
+    found = {}
+    for fix in fixes:
+        how = fix_evidence(repository, fix["commit"], base, commit, carried)
+        if how is not None:
+            found[fix["commit"]] = how
+    return found
+
+
 def manifest_problems(
     manifest: dict[str, Any], repository: Repository
 ) -> tuple[list[str], list[str]]:
-    """Problems with the pinned fork commits, and a line of evidence per entry."""
+    """Problems with the pinned fork commits, and a line of evidence per entry.
+
+    Every entry must name its branch's head, build on its upstream release,
+    carry only cherry-picks of required fixes, and list in ``fixes`` exactly
+    the required fixes it contains. A window entry must contain all of them;
+    an entry outside the window keeps the fixes it has. Every ``palomar/*``
+    branch of the fork must have an entry, since branches are never retired.
+    """
     problems: list[str] = []
     evidence: list[str] = []
     fixes = manifest["required_fixes"]
+    window = set(window_tags(manifest))
     for fix in fixes:
         if repository.resolve(fix["commit"]) is None:
             problems.append(f"required fix {fix['commit']} is not an upstream commit")
         elif not repository.is_ancestor(fix["commit"], "refs/upstream/main"):
             problems.append(f"required fix {fix['commit']} is not on upstream main")
+    branches = {
+        ref.removeprefix("refs/fork/")
+        for ref in repository.git("for-each-ref", "--format=%(refname)", "refs/fork/palomar/").stdout.split()
+    }
+    listed_branches = {entry["branch"] for entry in manifest["toolchains"].values()}
+    for branch in sorted(branches - listed_branches):
+        problems.append(
+            f"the fork has {branch}, but verso-toolchains.json has no entry for it; "
+            "branches are never retired, so restore its entry"
+        )
     for tag in supported_tags(manifest):
         entry = manifest["toolchains"][tag]
         commit, base = entry["commit"], entry["base_commit"]
@@ -343,18 +384,21 @@ def manifest_problems(
         toolchain = repository.git("show", f"{commit}:lean-toolchain", check=False).stdout.strip()
         if toolchain != f"{TOOLCHAIN_PREFIX}{entry['base_tag']}":
             problems.append(f"{tag}: {commit[:12]} builds with {toolchain!r}")
-        carried = repository.git("rev-list", "--reverse", f"{base}..{commit}").stdout.split()
-        found = []
+        found = contained_fixes(repository, fixes, base, commit)
+        in_window = tag in window
         for fix in fixes:
-            how = fix_evidence(repository, fix["commit"], base, commit, carried)
-            if how is None:
-                problems.append(
-                    f"{tag}: {entry['branch']} lacks upstream {fix['commit'][:12]} "
-                    f"(verso#{fix['pull_request']}, {fix['summary']})"
-                )
-            else:
-                found.append(f"verso#{fix['pull_request']} {how}")
+            label = f"upstream {fix['commit'][:12]} (verso#{fix['pull_request']}, {fix['summary']})"
+            if fix["commit"] in found:
+                if fix["commit"] not in entry["fixes"]:
+                    problems.append(
+                        f"{tag}: {entry['branch']} contains {label}, but its fixes do not list it"
+                    )
+            elif in_window:
+                problems.append(f"{tag}: {entry['branch']} lacks {label}")
+            elif fix["commit"] in entry["fixes"]:
+                problems.append(f"{tag}: its fixes list {label}, which {entry['branch']} lacks")
         listed = {fix["commit"] for fix in fixes}
+        carried = repository.git("rev-list", "--reverse", f"{base}..{commit}").stdout.split()
         for candidate in carried:
             body = repository.git("log", "-1", "--format=%B", candidate).stdout
             picked = re.findall(r"\(cherry picked from commit ([0-9a-f]{40})\)", body)
@@ -362,20 +406,72 @@ def manifest_problems(
                 problems.append(
                     f"{tag}: {candidate[:12]} on {entry['branch']} is not a cherry-pick of a required fix"
                 )
-        evidence.append(f"{tag}: {commit[:12]} on {entry['base_tag']}; " + "; ".join(found))
+        number = {fix["commit"]: fix["pull_request"] for fix in fixes}
+        status = "in the window" if in_window else "outside the window, kept"
+        evidence.append(
+            f"{tag} ({status}): {commit[:12]} on {entry['base_tag']}; "
+            + ("; ".join(f"verso#{number[fix]} {how}" for fix, how in found.items()) or "no required fixes")
+        )
     return problems, evidence
 
 
 def window_problems(manifest: dict[str, Any], window: dict[str, list[str]]) -> list[str]:
+    """Differences between the manifest's window and today's computed one.
+
+    A version leaving the window stays in ``toolchains``; only ``window``
+    changes. A version entering it needs an entry with every required fix.
+    """
     problems = []
-    listed = set(manifest["toolchains"])
-    for tag in sorted(set(window) - listed, key=version_key):
+    recorded = set(window_tags(manifest))
+    for tag in sorted(set(window) - recorded, key=version_key):
+        where = "an entry" if tag in manifest["toolchains"] else "no entry"
         problems.append(
-            f"{tag} is in the support window ({'; '.join(window[tag])}) but has no manifest entry"
+            f"{tag} is in the support window ({'; '.join(window[tag])}), but not in the manifest's "
+            f"window, and has {where} in toolchains"
         )
-    for tag in sorted(listed - set(window), key=version_key):
-        problems.append(f"{tag} is in the manifest but no longer in the support window")
+    for tag in sorted(recorded - set(window), key=version_key):
+        problems.append(
+            f"{tag} has left the support window: remove it from the manifest's window, "
+            "and keep its toolchains entry"
+        )
     return problems
+
+
+def baseline_problems(manifest: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    """Entries or recorded fixes that the baseline manifest has and this one dropped.
+
+    Branches are never retired and a version only gains fixes, so each
+    baseline entry must remain, on the same branch and release, listing at
+    least the fixes it listed.
+    """
+    problems = []
+    toolchains = baseline.get("toolchains")
+    if not isinstance(toolchains, dict):
+        return problems
+    for tag, old in sorted(toolchains.items()):
+        entry = manifest["toolchains"].get(tag)
+        if entry is None:
+            problems.append(f"{tag} was removed from verso-toolchains.json; branches are never retired")
+            continue
+        if not isinstance(old, dict):
+            continue
+        for key in ("branch", "base_tag"):
+            if key in old and old[key] != entry[key]:
+                problems.append(f"{tag}: {key} changed from {old[key]!r} to {entry[key]!r}")
+        dropped = [fix for fix in old.get("fixes", []) if fix not in entry["fixes"]]
+        for fix in dropped:
+            problems.append(
+                f"{tag}: upstream {fix[:12]} was dropped from its fixes; a version only gains fixes"
+            )
+    return problems
+
+
+def ci_matrix(manifest: dict[str, Any]) -> list[dict[str, str]]:
+    """One fixture render per entry: every pinned commit must keep building."""
+    return [
+        {"tag": tag, "commit": manifest["toolchains"][tag]["commit"]}
+        for tag in supported_tags(manifest)
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -383,8 +479,12 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     window_command = commands.add_parser("window", help="print today's support window")
     window_command.add_argument("--json", action="store_true")
+    matrix_command = commands.add_parser("matrix", help="print each entry as a JSON CI matrix")
+    matrix_command.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     check_command = commands.add_parser("check", help="check the manifest against the window and fork")
     check_command.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    check_command.add_argument("--baseline", type=Path,
+                               help="an earlier verso-toolchains.json whose entries must remain")
     check_command.add_argument("--fork", default=f"https://github.com/{FORK_REPOSITORY}")
     check_command.add_argument("--upstream", default=f"https://github.com/{UPSTREAM_REPOSITORY}")
     check_command.add_argument("--skip-window", action="store_true",
@@ -402,11 +502,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     manifest = load_manifest(arguments.manifest)
+    if arguments.command == "matrix":
+        print(json.dumps(ci_matrix(manifest)))
+        return 0
+
     problems: list[str] = []
     window: dict[str, list[str]] = {}
     if not arguments.skip_window:
         window = current_window()
         problems.extend(window_problems(manifest, window))
+    if arguments.baseline is not None:
+        baseline = json.loads(arguments.baseline.read_text(encoding="utf-8"))
+        problems.extend(baseline_problems(manifest, baseline if isinstance(baseline, dict) else {}))
     with tempfile.TemporaryDirectory() as directory:
         repository = fetch_repositories(Path(directory), arguments.fork, arguments.upstream)
         fork_problems, evidence = manifest_problems(manifest, repository)
@@ -424,7 +531,10 @@ def main(argv: list[str] | None = None) -> int:
         lines.append("Problems:")
         lines.extend(f"- {problem}" for problem in problems)
     else:
-        lines.append("verso-toolchains.json matches the support window and every branch has every fix.")
+        lines.append(
+            "verso-toolchains.json matches the support window, every window branch has every "
+            "fix, and every branch keeps the fixes it lists."
+        )
     text = "\n".join(lines) + "\n"
     print(text, end="")
     if arguments.report:

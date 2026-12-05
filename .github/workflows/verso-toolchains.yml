@@ -1,9 +1,9 @@
 name: Verso toolchains
 
-# Recompute the Lean versions Palomar renders (scripts/verso_toolchains.py)
-# every day. When they differ from verso-toolchains.json, or a pinned
-# PalomarRegistry/verso commit lacks a required fix, fail and open or update
-# one tracking issue; close it once everything matches again.
+# Recompute the support window (scripts/verso_toolchains.py) every day. When
+# it differs from the window in verso-toolchains.json, a window commit lacks a
+# required fix, or a PalomarRegistry/verso branch has no entry, fail and open
+# or update one tracking issue; close it once everything matches again.
 
 on:
   schedule:
@@ -64,9 +64,11 @@ jobs:
               echo "The check stopped before it could report; see the run log."
             fi
             echo
-            echo "To add a Lean version, push \`palomar/<tag>\` to PalomarRegistry/verso from upstream's"
-            echo "\`<tag>\` with the required fixes it lacks, then pin it in \`verso-toolchains.json\`."
-            echo "To add a fix, cherry-pick it with \`git cherry-pick -x\` onto every branch whose release"
+            echo "For a Lean version entering the window, push \`palomar/<tag>\` to PalomarRegistry/verso from"
+            echo "upstream's \`<tag>\` with the required fixes it lacks, then add its entry and add it to the"
+            echo "\`window\` in \`verso-toolchains.json\`. For a version leaving the window, remove it from the"
+            echo "\`window\` only: branches are never retired, so its entry stays."
+            echo "To add a fix, cherry-pick it with \`git cherry-pick -x\` onto every window branch whose release"
             echo "predates it. See the README of PalomarRegistry/verso."
           } > "$body"
           if [ -n "$number" ]; then

@@ -23,6 +23,7 @@ from scripts.render_challenge import (
     RUNTIME_SANITIZER,
     VERSO_RUNTIME,
     PreparedMathlibCacheTool,
+    SubmitterRenderError,
     artifact_manifest,
     challenge_only_manifest,
     compatible_verso_toolchain,
@@ -34,6 +35,7 @@ from scripts.render_challenge import (
     hydrate_mathlib_cache,
     legacy_mathlib_leantar_version,
     merge_renderer_manifest,
+    outside_window_verso_failure,
     parsed_challenge_metadata,
     parser,
     prepare,
@@ -41,6 +43,7 @@ from scripts.render_challenge import (
     prepare_legacy_mathlib_cache_tool,
     prepare_workspace,
     proofwidgets_source_layout,
+    render_failure_diagnostic,
     sanitize_bundle,
     stage_legacy_proofwidgets_release,
     static_html_sanitize,
@@ -48,6 +51,7 @@ from scripts.render_challenge import (
     trusted_lakefile,
     validated_audit_declarations,
     verify_sandbox_confinement,
+    verso_repository,
     write_core_notation_audit_handoff,
 )
 from scripts.render_report import AcceptedRenderPaths, PreparedRenderReport, RenderSource
@@ -1404,7 +1408,7 @@ end Audit.Task
                 'name = "headline"\n[[lean_lib]]\nname = "Audit"\n', encoding="utf-8"
             )
             (template / "lean-toolchain").write_text(
-                "leanprover/lean4:v4.36.0\n", encoding="utf-8"
+                "leanprover/lean4:v4.35.0-rc2\n", encoding="utf-8"
             )
             output = root / "report.json"
             args = argparse.Namespace(
@@ -1506,7 +1510,7 @@ end Audit.Task
                 'name = "headline"\n[[lean_lib]]\nname = "Headline"\n', encoding="utf-8"
             )
             (template / "lean-toolchain").write_text(
-                "leanprover/lean4:v4.36.0\n", encoding="utf-8"
+                "leanprover/lean4:v4.35.0-rc2\n", encoding="utf-8"
             )
             output = root / "report.json"
             args = argparse.Namespace(
@@ -1601,6 +1605,196 @@ end Audit.Task
             )
             self.assertIn("schema_version 3", report["errors"][0])
 
+    def test_runtime_script_digests_match_database_contract(self):
+        self.assertEqual(
+            hashlib.sha256(RUNTIME_SANITIZER.encode()).hexdigest(),
+            "37003e46e52ea8ca4ab4dc59e99a5fa35c4db8e029abddd7c4996df8b94815f6",
+        )
+        self.assertEqual(
+            hashlib.sha256(VERSO_RUNTIME.encode()).hexdigest(),
+            "332773edafa3ac712ec3fba31d4c6ece2339693958873a9020a9be1bddb22538",
+        )
+        self.assertEqual(
+            hashlib.sha256(RENDER_STYLES.encode()).hexdigest(),
+            "f16b4aa1e470cb136215b68cf37d60122ed4cfb3daf1ff3d761f87867a24f8d7",
+        )
+        self.assertEqual(
+            hashlib.sha256(_injected_surface_style().encode()).hexdigest(),
+            "d8ec37ef050d7574db046aa9c8ea8a7d551e85b3d074d86c0d2d55f66530f285",
+        )
+        page = static_html_sanitize(
+            '<html><head><base href="../"></head><body></body></html>',
+            "../palomar-sanitize.js", "../palomar-verso.js",
+        )
+        head = re.search(r"<head>.*?</head>", page, re.DOTALL)[0]
+        self.assertEqual(
+            hashlib.sha256(head.encode()).hexdigest(),
+            "f2e330b784bd915146b05201140bd2ea9b4dae32a938a90e10c158c81d1665a1",
+        )
+
+    def test_the_renderer_prefers_the_toolchains_exact_release(self):
+        """No table to keep current: first try the toolchain's own version."""
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit",
+            side_effect=lambda repo, tag: f"{repo}@{tag}",
+        ) as resolve:
+            self.assertEqual(
+                toolchain_verso_commit("leanprover/lean4:v4.35.0-rc2"),
+                "leanprover/verso@v4.35.0-rc2",
+            )
+        self.assertEqual(resolve.call_args.args, ("leanprover/verso", "v4.35.0-rc2"))
+
+    def test_a_stable_patch_release_falls_back_to_patch_zero(self):
+        missing = VerificationError(
+            "leanprover/verso has published no v4.34.2 release",
+            code="palomar.toolchain_release_missing",
+            owner="palomar",
+        )
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit",
+            side_effect=[missing, "3" * 40],
+        ) as resolve:
+            self.assertEqual(
+                toolchain_verso_commit("leanprover/lean4:v4.34.2"),
+                "3" * 40,
+            )
+        self.assertEqual(
+            resolve.call_args_list,
+            [
+                mock.call("leanprover/verso", "v4.34.2"),
+                mock.call("leanprover/verso", "v4.34.0"),
+            ],
+        )
+
+    def test_release_candidates_do_not_fall_back(self):
+        missing = VerificationError(
+            "leanprover/verso has published no v4.36.0-rc3 release",
+            code="palomar.toolchain_release_missing",
+            owner="palomar",
+        )
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit",
+            side_effect=missing,
+        ) as resolve:
+            with self.assertRaises(VerificationError) as raised:
+                toolchain_verso_commit("leanprover/lean4:v4.36.0-rc3")
+        self.assertIs(raised.exception, missing)
+        resolve.assert_called_once_with("leanprover/verso", "v4.36.0-rc3")
+
+    def test_missing_exact_and_patch_zero_tags_report_the_release_line(self):
+        exact_missing = VerificationError(
+            "leanprover/verso has published no v4.34.2 release",
+            code="palomar.toolchain_release_missing",
+            owner="palomar",
+        )
+        base_missing = VerificationError(
+            "leanprover/verso has published no v4.34.0 release",
+            code="palomar.toolchain_release_missing",
+            owner="palomar",
+        )
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit",
+            side_effect=[exact_missing, base_missing],
+        ):
+            with self.assertRaises(VerificationError) as raised:
+                toolchain_verso_commit("leanprover/lean4:v4.34.2")
+        self.assertEqual(raised.exception.code, "palomar.toolchain_release_missing")
+        self.assertEqual(raised.exception.owner, "palomar")
+        self.assertIn("neither v4.34.2 nor v4.34.0", str(raised.exception))
+        self.assertTrue(raised.exception.__suppress_context__)
+
+    def test_provider_lookup_failures_do_not_trigger_a_fallback(self):
+        unavailable = VerificationError(
+            "could not read leanprover/verso releases",
+            code="provider.release_lookup_failed",
+            owner="provider",
+            retryable=True,
+        )
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit",
+            side_effect=unavailable,
+        ) as resolve:
+            with self.assertRaises(VerificationError) as raised:
+                toolchain_verso_commit("leanprover/lean4:v4.36.2")
+        self.assertIs(raised.exception, unavailable)
+        resolve.assert_called_once_with("leanprover/verso", "v4.36.2")
+
+    def test_a_listed_toolchain_renders_with_its_pinned_fork_commit(self):
+        manifest = verso_toolchains.load_manifest()
+        with mock.patch("scripts.render_challenge.resolve_release_commit") as resolve:
+            for tag, entry in manifest["toolchains"].items():
+                with self.subTest(tag=tag):
+                    commit = toolchain_verso_commit(f"leanprover/lean4:{tag}")
+                    self.assertEqual(commit, entry["commit"])
+                    self.assertEqual(verso_repository(commit), "PalomarRegistry/verso")
+        resolve.assert_not_called()
+
+    def test_the_releases_palomar_once_patched_have_fork_branches(self):
+        """v4.35.0-rc4, v4.35.0 and v4.36.0-rc1 keep every fix they were patched with."""
+        manifest = verso_toolchains.load_manifest()
+        required = [fix["commit"] for fix in manifest["required_fixes"]]
+        for tag in ("v4.35.0-rc4", "v4.35.0", "v4.36.0-rc1"):
+            with self.subTest(tag=tag):
+                self.assertEqual(manifest["toolchains"][tag]["fixes"], required)
+
+    def test_an_unlisted_toolchain_renders_with_upstream_verso(self):
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit", return_value="3" * 40
+        ) as resolve:
+            self.assertEqual(toolchain_verso_commit("leanprover/lean4:v4.35.0-rc2"), "3" * 40)
+        resolve.assert_called_once_with("leanprover/verso", "v4.35.0-rc2")
+        self.assertEqual(verso_repository("3" * 40), "leanprover/verso")
+
+    def test_a_patch_release_falls_back_to_its_release_lines_fork_branch(self):
+        missing = VerificationError(
+            "leanprover/verso has published no v4.35.1 release",
+            code="palomar.toolchain_release_missing",
+            owner="palomar",
+        )
+        pinned = verso_toolchains.load_manifest()["toolchains"]["v4.35.0"]["commit"]
+        with mock.patch(
+            "scripts.render_challenge.resolve_release_commit", side_effect=[missing]
+        ) as resolve:
+            self.assertEqual(toolchain_verso_commit("leanprover/lean4:v4.35.1"), pinned)
+        resolve.assert_called_once_with("leanprover/verso", "v4.35.1")
+
+    def test_an_invalid_manifest_is_palomars_to_repair(self):
+        with mock.patch(
+            "scripts.verso_toolchains.load_manifest",
+            side_effect=verso_toolchains.ManifestError("verso-toolchains.json is unreadable"),
+        ):
+            with self.assertRaises(VerificationError) as raised:
+                toolchain_verso_commit("leanprover/lean4:v4.36.0")
+        self.assertEqual(raised.exception.code, "palomar.verso_manifest_invalid")
+        self.assertEqual(raised.exception.owner, "palomar")
+
+    def test_a_known_verso_bug_outside_the_window_is_the_submitters(self):
+        window = verso_toolchains.window_tags(verso_toolchains.load_manifest())
+        outputs = (
+            "error: missing data file for module Challenge.Basic",
+            "uncaught exception: Duplicate document ID: \"Challenge.square\"",
+        )
+        # Plain upstream Verso, and a kept fork branch outside the window.
+        for toolchain in ("leanprover/lean4:v4.35.0-rc2", "leanprover/lean4:v4.35.0-rc4"):
+            for output in outputs:
+                with self.subTest(toolchain=toolchain, output=output):
+                    error = outside_window_verso_failure(toolchain, f"build log\n{output}\n")
+                    self.assertIsInstance(error, SubmitterRenderError)
+                    self.assertEqual(error.code, "toolchain.render_unsupported")
+                    self.assertEqual(error.owner, "submitter")
+                    self.assertFalse(error.retryable)
+                    self.assertIn(f"Use a supported Lean version: {', '.join(window)}", str(error))
+                    self.assertIn(", ".join(window), error.next_action)
+                    diagnostic = render_failure_diagnostic(error, "verso-html")
+                    self.assertEqual(diagnostic["owner"], "submitter")
+        # Any other failure, and every failure in the window, keeps its owner.
+        self.assertIsNone(outside_window_verso_failure("leanprover/lean4:v4.35.0-rc2", "error: oops"))
+        for tag in window:
+            with self.subTest(tag=tag):
+                self.assertIsNone(
+                    outside_window_verso_failure(f"leanprover/lean4:{tag}", outputs[1])
+                )
+
     def test_execute_refuses_a_verso_commit_that_the_manifest_does_not_pin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1648,69 +1842,6 @@ end Audit.Task
             report = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "error")
             self.assertIn("verso-toolchains.json pins", json.dumps(report))
-
-    def test_runtime_script_digests_match_database_contract(self):
-        self.assertEqual(
-            hashlib.sha256(RUNTIME_SANITIZER.encode()).hexdigest(),
-            "37003e46e52ea8ca4ab4dc59e99a5fa35c4db8e029abddd7c4996df8b94815f6",
-        )
-        self.assertEqual(
-            hashlib.sha256(VERSO_RUNTIME.encode()).hexdigest(),
-            "332773edafa3ac712ec3fba31d4c6ece2339693958873a9020a9be1bddb22538",
-        )
-        self.assertEqual(
-            hashlib.sha256(RENDER_STYLES.encode()).hexdigest(),
-            "f16b4aa1e470cb136215b68cf37d60122ed4cfb3daf1ff3d761f87867a24f8d7",
-        )
-        self.assertEqual(
-            hashlib.sha256(_injected_surface_style().encode()).hexdigest(),
-            "d8ec37ef050d7574db046aa9c8ea8a7d551e85b3d074d86c0d2d55f66530f285",
-        )
-        page = static_html_sanitize(
-            '<html><head><base href="../"></head><body></body></html>',
-            "../palomar-sanitize.js", "../palomar-verso.js",
-        )
-        head = re.search(r"<head>.*?</head>", page, re.DOTALL)[0]
-        self.assertEqual(
-            hashlib.sha256(head.encode()).hexdigest(),
-            "f2e330b784bd915146b05201140bd2ea9b4dae32a938a90e10c158c81d1665a1",
-        )
-
-    def test_the_renderer_pins_the_manifest_commit(self):
-        """verso-toolchains.json is the only source of the Verso to build."""
-        manifest = verso_toolchains.load_manifest()
-        for tag, entry in manifest["toolchains"].items():
-            with self.subTest(tag=tag):
-                self.assertEqual(toolchain_verso_commit(f"leanprover/lean4:{tag}"), entry["commit"])
-
-    def test_a_toolchain_outside_the_manifest_is_the_submitters_to_change(self):
-        supported = verso_toolchains.supported_tags(verso_toolchains.load_manifest())
-        for toolchain in (
-            "leanprover/lean4:v4.20.0",
-            "leanprover/lean4:v4.35.0-rc2",
-            "leanprover/lean4:v4.36.2",
-            "leanprover/lean4:v99.0.0",
-        ):
-            with self.subTest(toolchain=toolchain):
-                with self.assertRaises(VerificationError) as raised:
-                    toolchain_verso_commit(toolchain)
-                error = raised.exception
-                self.assertEqual(error.code, "toolchain.render_unsupported")
-                self.assertEqual(error.owner, "submitter")
-                self.assertFalse(error.retryable)
-                self.assertIn(toolchain, str(error))
-                self.assertIn(f"Use a supported Lean version: {', '.join(supported)}", str(error))
-                self.assertIn(", ".join(supported), error.next_action)
-
-    def test_an_invalid_manifest_is_palomars_to_repair(self):
-        with mock.patch(
-            "scripts.verso_toolchains.load_manifest",
-            side_effect=verso_toolchains.ManifestError("verso-toolchains.json is unreadable"),
-        ):
-            with self.assertRaises(VerificationError) as raised:
-                toolchain_verso_commit("leanprover/lean4:v4.36.0")
-        self.assertEqual(raised.exception.code, "palomar.verso_manifest_invalid")
-        self.assertEqual(raised.exception.owner, "palomar")
 
     def test_verso_patch_zero_is_compatible_with_a_stable_patch_release(self):
         self.assertTrue(
@@ -1850,6 +1981,20 @@ end Audit.Task
                 )
             self.assertEqual(raised.exception.code, "palomar.renderer_toolchain_mismatch")
             self.assertEqual(raised.exception.owner, "palomar")
+
+    def test_a_toolchain_below_the_minimum_is_refused(self):
+        with self.assertRaisesRegex(VerificationError, "older than the minimum"):
+            toolchain_verso_commit("leanprover/lean4:v4.20.0")
+
+    def test_historical_rendering_does_not_lower_the_new_submission_floor(self):
+        from scripts.verify_submission import supported_toolchain
+
+        for toolchain in ("leanprover/lean4:v4.28.0", "leanprover/lean4:v4.29.0", "leanprover/lean4:v4.30.0"):
+            with self.subTest(toolchain=toolchain):
+                with self.assertRaisesRegex(VerificationError, "older than the minimum"):
+                    supported_toolchain(toolchain)
+                with mock.patch("scripts.render_challenge.resolve_release_commit", return_value="1" * 40):
+                    self.assertEqual(toolchain_verso_commit(toolchain), "1" * 40)
 
     def test_a_toolchain_that_is_not_a_lean_release_is_refused(self):
         for value in ("leanprover/lean4:nightly-2026-08-01", "v4.36.0", "leanprover/lean4:v4"):

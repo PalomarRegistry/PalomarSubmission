@@ -304,7 +304,7 @@ class ColdBuildWorkflowTests(unittest.TestCase):
             if step.get("name") == "Exercise the real configured-module renderer"
         )
         self.assertIn("scripts/smoke_render_module_identity.py", renderer_step["run"])
-        self.assertIn("--source pipeline/tests/fixtures/render-cslib", renderer_step["run"])
+        self.assertIn("--source pipeline/tests/fixtures/cold-cslib", renderer_step["run"])
         self.assertIn('--renderer-commit "${{ github.sha }}"', renderer_step["run"])
         self.assertIn("--bwrap-source-tag v0.12.0", renderer_step["run"])
         self.assertNotIn("landrun", renderer_step["run"])
