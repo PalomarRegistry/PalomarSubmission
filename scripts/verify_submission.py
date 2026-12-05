@@ -2264,19 +2264,58 @@ def shadowing_dependency(
     return None
 
 
-def module_root_shadowed(module: str, dependency: str) -> VerificationError:
+def module_root_shadowed(
+    module: str, dependency: str, *, role: str = "challenge"
+) -> VerificationError:
+    """The submitter-facing refusal for a module whose source a dependency captures.
+
+    `role` is "challenge" or "solution", naming the comparator.json field to
+    change. A shadowed Solution is resolved inside the dependency too, so the
+    report would record the dependency's file and the Challenge render would
+    then refuse it.
+    """
     root = module.split(".", 1)[0]
+    label = "Challenge" if role == "challenge" else "Solution"
     return VerificationError(
-        f"the Challenge module's top-level name {root!r} is also a top-level entry of the "
-        f"dependency {dependency!r}, which is where Verso would look for its source",
-        code="challenge.module_root_shadowed",
-        field="comparator.challenge_module",
+        f"the {label} module's top-level name {root!r} is also a top-level entry of the "
+        f"dependency {dependency!r}, so Lean would look for the {label} source inside "
+        "that dependency",
+        code=f"{role}.module_root_shadowed",
+        field=f"comparator.{role}_module",
         next_action=(
-            "Move the Challenge module under a top-level directory that no dependency also has "
-            "at its top level, update challenge_module in comparator.json, commit the change, "
-            "and make a new submission."
+            f"Rename the {label} module so that no dependency defines the same top-level name "
+            f"(for example, move it under a directory named after your project), update "
+            f"{role}_module in comparator.json, commit the change, and make a new submission."
         ),
     )
+
+
+def module_under_lake(module: str, path: str, *, role: str) -> VerificationError:
+    label = "Challenge" if role == "challenge" else "Solution"
+    return VerificationError(
+        f"the {label} module {module!r} resolves to {path}, under a .lake directory, "
+        "not to a committed source file of the submitted project",
+        code=f"{role}.module_under_lake",
+        field=f"comparator.{role}_module",
+        path=path,
+        next_action=(
+            f"Rename the {label} module so that no dependency defines the same name and its "
+            f"source is a committed file of the project, update {role}_module in "
+            "comparator.json, commit the change, and make a new submission."
+        ),
+    )
+
+
+def reject_lake_module_paths(report: dict[str, Any]) -> None:
+    """Refuse a Challenge or Solution path recorded under any `.lake` directory.
+
+    Submitted `.lake` directories are discarded before verification, so such a
+    path can only be a dependency's file reached through Lake's source path.
+    """
+    for role in ("challenge", "solution"):
+        path = str(report[role].get("path", ""))
+        if ".lake" in path.split("/"):
+            raise module_under_lake(report["comparator"][f"{role}_module"], path, role=role)
 
 
 def check_mathlib_toolchain(
@@ -6377,11 +6416,12 @@ def execute(args: argparse.Namespace) -> int:
         report["stage"] = "dependency-provenance"
         guarded_write()
         packages = manifest_packages(source)
-        shadow = shadowing_dependency(
-            report["comparator"]["challenge_module"], packages, source=source, checkout=checkout
-        )
-        if shadow is not None:
-            raise module_root_shadowed(report["comparator"]["challenge_module"], shadow)
+        for role in ("challenge", "solution"):
+            module = report["comparator"][f"{role}_module"]
+            shadow = shadowing_dependency(module, packages, source=source, checkout=checkout)
+            if shadow is not None:
+                raise module_root_shadowed(module, shadow, role=role)
+        reject_lake_module_paths(report)
         allowlist = package_allowlist(
             source, packages, checkout=checkout, base_env=env
         )

@@ -101,6 +101,14 @@ VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM = "cb7dc84d54b69269254bf4390a2e53db49a0e26
 # and so misses; the structure's docstring then goes to its first documented
 # field, whose search document Verso's HTML index sees twice and rejects.
 VERSO_DOTTED_DECL_DOCSTRING_FIX = "dotted-declaration-docstring-attribution"
+# An attribute can define a further constant with its own docstring, as in
+# Mathlib's `@[to_additive Foo /-- ... -/] def bar`. The declaration modifiers
+# then hold `Foo`'s definition site and `bar`'s doc comment but not `bar`'s
+# declId, so Verso's literate heuristic gives both docstrings to `Foo` and its
+# HTML index rejects the second. Upstream verso#1089 fixes this after these
+# releases; backport its attribute pass.
+VERSO_ATTRIBUTE_DOCSTRING_FIX = "attribute-defined-constant-docstring-attribution"
+VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM = "2cf1199d3f0859536d6e656e30d754925804fb56"
 # Only CI workflow changes separate these immutable revisions. Preserve the
 # submitted revision because Mathlib's cache checks shared-dependency pins.
 SOURCE_IDENTICAL_PLAUSIBLE_REVISIONS = frozenset({
@@ -644,6 +652,99 @@ def load_json_object(path: Path) -> dict[str, Any]:
     return value
 
 
+class SubmitterRenderError(VerificationError):
+    """A render failure the submitted source causes, and will cause every time.
+
+    Only failures raised as this type (or ComparedDeclarationsNotRendered)
+    are reported as the submitter's: a plain VerificationError defaults to
+    the submitter owner, but most renderer failures are Palomar's own, so
+    `render_failure_diagnostic` treats an untyped one as Palomar's.
+    """
+
+    def __init__(self, message: str, **kwargs: Any) -> None:
+        kwargs.setdefault("retryable", False)
+        super().__init__(message, owner="submitter", **kwargs)
+
+    @classmethod
+    def adopt(cls, error: VerificationError) -> SubmitterRenderError:
+        """Type a submitter-owned VerificationError raised by shared verifier code."""
+        return cls(
+            str(error),
+            code=error.code,
+            next_action=error.next_action,
+            path=error.path,
+            line=error.line,
+            column=error.column,
+            field=error.field,
+            detail=error.detail,
+        )
+
+
+RENDER_TOO_LARGE_CODE = "challenge.render_too_large"
+RENDER_TOO_LARGE_EXIT = 4
+
+
+class RenderOutputFileTooLarge(SubmitterRenderError):
+    """One rendered file is over MAX_RENDER_FILE_BYTES.
+
+    The Challenge page is rendered with hover information for every token, so
+    a long Challenge can produce a page far larger than its source. The cap
+    stays: a page this size is not readable, so the Challenge itself has to
+    become smaller.
+    """
+
+    def __init__(self, relative: str, size: int) -> None:
+        cap_mib = MAX_RENDER_FILE_BYTES // (1024 * 1024)
+        super().__init__(
+            f"the rendered Challenge page is too large: {relative} is "
+            f"{size / (1024 * 1024):.1f} MiB, over the {cap_mib} MiB limit for one rendered file",
+            code=RENDER_TOO_LARGE_CODE,
+            field="comparator.challenge_module",
+            detail=(
+                "Palomar renders the Challenge as one page with type and hover information "
+                "for every identifier, so the page grows much faster than the Challenge "
+                "source. A page over the limit cannot be read comfortably, and Palomar "
+                "does not publish it."
+            ),
+            next_action=(
+                "Split or trim the Challenge: move supporting definitions and lemmas that "
+                "the compared statements do not need out of the Challenge module, or "
+                "shorten long proofs and examples in it, then commit the change and make "
+                "a new submission using the new commit SHA."
+            ),
+        )
+        self.relative = relative
+        self.size = size
+
+
+def submitter_path_error(field: str, value: str) -> SubmitterRenderError:
+    """An accepted Challenge or Solution path the renderer refuses to open.
+
+    The verifier recorded this path from Lake's source path. A `.lake` path
+    means a dependency defines a module of the same name and Lake found the
+    dependency's file first; the renderer will refuse it on every attempt.
+    """
+    label = "Challenge" if field == "challenge_path" else "Solution"
+    role = "challenge" if field == "challenge_path" else "solution"
+    if any(segment.lower() == ".lake" for segment in value.split("/")):
+        message = (
+            f"the {label} module resolves to {value}, a file inside a dependency, because "
+            f"a dependency defines a module with the same name"
+        )
+    else:
+        message = f"the accepted {label} path {value!r} is not a safe repository-relative path"
+    return SubmitterRenderError(
+        message,
+        code=f"{role}.unsafe_render_path",
+        field=f"comparator.{role}_module",
+        next_action=(
+            f"Rename the {label} module so that no dependency defines the same name, update "
+            f"{role}_module in comparator.json, commit the change, and make a new submission "
+            "using the new commit SHA."
+        ),
+    )
+
+
 class ComparedDeclarationsNotRendered(VerificationError):
     """Trusted sanitizer result for compared declarations with no HTML anchor."""
 
@@ -715,13 +816,57 @@ def compared_declarations_not_rendered(declarations: list[str]) -> VerificationE
     return ComparedDeclarationsNotRendered(declarations)
 
 
-def sanitize_diagnostic_document(error: ComparedDeclarationsNotRendered) -> dict[str, Any]:
+def sanitize_diagnostic_document(
+    error: ComparedDeclarationsNotRendered | RenderOutputFileTooLarge,
+) -> dict[str, Any]:
+    if isinstance(error, RenderOutputFileTooLarge):
+        return {
+            "schema_version": 1,
+            "code": RENDER_TOO_LARGE_CODE,
+            "path": error.relative,
+            "bytes": error.size,
+        }
     return {
         "schema_version": 1,
         "code": MISSING_DECLARATION_CODE,
         "declarations": list(error.declarations),
         "total": error.total,
     }
+
+
+def read_render_too_large_diagnostic(
+    path: Path, roots: tuple[Path, ...]
+) -> RenderOutputFileTooLarge:
+    """Accept the sanitizer's size claim only if this process measures it too.
+
+    The sanitizer runs inside the sandbox; the file it names is in one of the
+    directories it read or wrote, and the claim is believed only if that file
+    is a regular file over the cap here as well.
+    """
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_SANITIZE_DIAGNOSTIC_BYTES:
+        raise VerificationError("sanitizer diagnostic channel is missing or invalid")
+    value = load_json_object(path)
+    relative = value.get("path")
+    if (
+        set(value) != {"schema_version", "code", "path", "bytes"}
+        or value.get("schema_version") != 1
+        or value.get("code") != RENDER_TOO_LARGE_CODE
+        or not isinstance(relative, str)
+        or not 1 <= len(relative) <= MAX_REPORTED_DECLARATION_LENGTH
+        or relative.startswith("/")
+        or any(part in {"", ".", ".."} for part in relative.split("/"))
+    ):
+        raise VerificationError("sanitizer diagnostic channel has an unsupported shape")
+    for root in roots:
+        candidate = root / relative
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        if not candidate.resolve().is_relative_to(root.resolve()):
+            continue
+        size = candidate.stat().st_size
+        if size > MAX_RENDER_FILE_BYTES:
+            return RenderOutputFileTooLarge(relative, size)
+    raise VerificationError("sanitizer reported an oversized file that is not oversized")
 
 
 def read_sanitize_diagnostic(path: Path) -> ComparedDeclarationsNotRendered:
@@ -752,7 +897,7 @@ def read_sanitize_diagnostic(path: Path) -> ComparedDeclarationsNotRendered:
 def render_failure_diagnostic(error: BaseException, stage: str) -> dict[str, Any]:
     """Classify renderer failures from typed, trusted process boundaries."""
     message = str(error)
-    if isinstance(error, ComparedDeclarationsNotRendered):
+    if isinstance(error, (ComparedDeclarationsNotRendered, SubmitterRenderError)):
         return error.diagnostic(stage)
     if isinstance(error, subprocess.TimeoutExpired):
         return VerificationError(
@@ -923,12 +1068,18 @@ def prepare(args: argparse.Namespace) -> int:
             if project_relative is not None
             else source.resolve()
         )
-        challenge_relative = normalized_repository_path(
-            supplied_paths.challenge_path, "challenge_path"
-        )
-        solution_relative = normalized_repository_path(
-            supplied_paths.solution_path, "solution_path"
-        )
+        try:
+            challenge_relative = normalized_repository_path(
+                supplied_paths.challenge_path, "challenge_path"
+            )
+        except VerificationError as error:
+            raise submitter_path_error("challenge_path", supplied_paths.challenge_path) from error
+        try:
+            solution_relative = normalized_repository_path(
+                supplied_paths.solution_path, "solution_path"
+            )
+        except VerificationError as error:
+            raise submitter_path_error("solution_path", supplied_paths.solution_path) from error
         comparator_relative = normalized_repository_path(
             supplied_paths.comparator_config_path, "comparator_config_path"
         )
@@ -1003,12 +1154,57 @@ def prepare(args: argparse.Namespace) -> int:
                 handle.write(f"verso_commit={verso_commit}\n")
     except Exception as error:  # noqa: BLE001 - workflow failures become a bounded report
         report["errors"].append(str(error))
+        if isinstance(error, SubmitterRenderError):
+            bind_prepare_failure(report, args, error)
         write_json(output, report)
         workflow_output = os.environ.get("GITHUB_OUTPUT")
         if workflow_output:
             with open(workflow_output, "a", encoding="utf-8") as handle:
                 handle.write("ready=false\nlean_toolchain=\nverso_commit=\n")
     return 0
+
+
+def bind_prepare_failure(
+    report: dict[str, Any], args: argparse.Namespace, error: SubmitterRenderError
+) -> None:
+    """Make a submitter-owned preparation failure a result the reviewer can settle.
+
+    The reviewer settles a render as the submitter's only from a report bound
+    to the request's source, renderer commit, and workflow run. Preparation
+    knows all three only when the workflow passed the renderer commit and run
+    URL; without them the report keeps only its errors, which the reviewer
+    retries as before.
+    """
+    renderer_commit = str(getattr(args, "renderer_commit", "") or "")
+    workflow_url = str(getattr(args, "workflow_url", "") or "")
+    if not SHA_RE.fullmatch(renderer_commit) or not workflow_url:
+        return
+    try:
+        repository, repository_url = normalized_repository(args.repository)
+        source = RenderSource(
+            repository=repository,
+            repository_url=repository_url,
+            commit=args.commit.strip().lower(),
+            challenge_sha256=args.challenge_sha256.strip().lower(),
+            paths=AcceptedRenderPaths(
+                project_path=args.project_path.strip(),
+                challenge_path=args.challenge_path.strip(),
+                solution_path=args.solution_path.strip(),
+                comparator_config_path=args.comparator_config_path.strip(),
+                lakefile_path=args.lakefile_path.strip(),
+                lean_toolchain_path=args.lean_toolchain_path.strip(),
+            ),
+        )
+    except (VerificationError, RenderReportError):
+        return
+    report.update(
+        {
+            "source": source.as_dict(),
+            "renderer_commit": renderer_commit,
+            "workflow_url": workflow_url,
+        }
+    )
+    append_render_failure(report, error)
 
 
 def contained_manifest_paths(manifest: dict[str, Any], project: Path, repository: Path) -> dict[str, Any]:
@@ -1503,11 +1699,47 @@ def prepare_workspace(
     )
 
 
+# The verso#1089 attribute pass, as (before, after) edits of the released
+# `findDocstringDefs`. The recursive helper needs `partial`.
+VERSO_ATTRIBUTE_DOCSTRING_EDITS: tuple[tuple[bytes, bytes], ...] = tuple(
+    (before.encode(), after.encode())
+    for before, after in (
+        (
+            "\ndef findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
+            "\npartial def findDocstringDefs (stx : Syntax) (t : InfoTree) : TermElabM Syntax := do\n",
+        ),
+        (
+            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n",
+            "    return (← findInternalDocString? (← getEnv) x.1) |>.isSome\n"
+            "  let (stx, defSites) ← (rewriteAttrComments stx).run defSites\n",
+        ),
+        (
+            "  return stx\nwhere\n  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
+            "  return stx\nwhere\n"
+            "  rewriteAttrComments (stx : Syntax) : StateT (List (Name × Syntax)) TermElabM Syntax := do\n"
+            "    let .node info kind args := stx | return stx\n"
+            "    let new := Syntax.node info kind (← args.mapM rewriteAttrComments)\n"
+            "    if kind != ``Lean.Parser.Term.attrInstance then return new\n"
+            "    let some range := stx.getRange? | return new\n"
+            "    let inside := (← get).filter fun (_, site) =>\n"
+            "      site.getRange?.map (range.includes · true true) |>.getD false\n"
+            "    let [x] := inside.map (·.1) |>.eraseDups | return new\n"
+            "    modify (·.filter (·.1 != x))\n"
+            "    new.replaceM fun s => do\n"
+            "      if s.isOfKind ``docComment then some <$> rewriteComment x s else pure none\n"
+            "\n"
+            "  identMatch (stx1 stx2 : Syntax) : Bool :=\n",
+        ),
+    )
+)
+
+
 def apply_verso_backports(
     project: Path, checkout: Path, revision: str
 ) -> dict[str, Any] | None:
     """Patch authenticated Verso releases: upstream's module/server import fix,
-    and docstring attribution for declarations with dotted names."""
+    docstring attribution for declarations with dotted names, and upstream's
+    docstring attribution for constants that attributes define."""
     expected_source = VERSO_MODULE_IMPORT_BACKPORT_SOURCES.get(revision)
     if expected_source is None:
         return None
@@ -1545,10 +1777,17 @@ def apply_verso_backports(
     if original.count(match_before) != 1:
         raise VerificationError("Verso backport identifier match is not unique")
     patched = original.replace(before, after).replace(match_before, match_after)
+    for attribute_before, attribute_after in VERSO_ATTRIBUTE_DOCSTRING_EDITS:
+        if patched.count(attribute_before) != 1:
+            raise VerificationError("Verso backport attribute docstring anchor is not unique")
+        patched = patched.replace(attribute_before, attribute_after)
     replace_workspace_file(source, patched)
     return {
-        "upstream_commit": VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM,
-        "fixes": [VERSO_DOTTED_DECL_DOCSTRING_FIX],
+        "upstream_commits": [
+            VERSO_MODULE_IMPORT_BACKPORT_UPSTREAM,
+            VERSO_ATTRIBUTE_DOCSTRING_UPSTREAM,
+        ],
+        "fixes": [VERSO_DOTTED_DECL_DOCSTRING_FIX, VERSO_ATTRIBUTE_DOCSTRING_FIX],
         "path": relative.as_posix(),
         "before_sha256": expected_source,
         "after_sha256": hashlib.sha256(patched).hexdigest(),
@@ -1909,7 +2148,7 @@ def validate_output_file(path: Path, root: Path) -> tuple[str, int, str]:
         raise VerificationError(f"render output has an unexpected file type: {relative}")
     size = path.stat().st_size
     if size > MAX_RENDER_FILE_BYTES:
-        raise VerificationError(f"render output file exceeds the per-file cap: {relative}")
+        raise RenderOutputFileTooLarge(relative, size)
     return relative, size, sha256(path)
 
 
@@ -2057,6 +2296,9 @@ def sanitize_command(args: argparse.Namespace) -> int:
     except ComparedDeclarationsNotRendered as error:
         write_json(diagnostic_out, sanitize_diagnostic_document(error))
         return MISSING_DECLARATION_EXIT
+    except RenderOutputFileTooLarge as error:
+        write_json(diagnostic_out, sanitize_diagnostic_document(error))
+        return RENDER_TOO_LARGE_EXIT
     return 0
 
 
@@ -3210,7 +3452,9 @@ def execute(args: argparse.Namespace) -> int:
             checkout=workspace_checkout,
         )
         if shadow is not None:
-            raise module_root_shadowed(render_workspace.challenge_module, shadow)
+            raise SubmitterRenderError.adopt(
+                module_root_shadowed(render_workspace.challenge_module, shadow)
+            )
         literate = sandboxed_run(
             [str(lake), "build", "Challenge:literate"],
             cwd=workspace,
@@ -3352,6 +3596,10 @@ def execute(args: argparse.Namespace) -> int:
         )
         if sanitized.returncode == MISSING_DECLARATION_EXIT:
             raise read_sanitize_diagnostic(sanitize_diagnostic)
+        if sanitized.returncode == RENDER_TOO_LARGE_EXIT:
+            raise read_render_too_large_diagnostic(
+                sanitize_diagnostic, (raw_output, clean_output)
+            )
         if sanitized.returncode:
             detail = (sanitized.stderr or sanitized.stdout).strip()[-8000:]
             raise VerificationError(
@@ -3427,6 +3675,10 @@ def parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument("--source-url", default="")
     prepare_parser.add_argument("--source-sha256", default="")
     prepare_parser.add_argument("--tombstone-url", default="")
+    # Optional so an older workflow still prepares; they bind a submitter-owned
+    # preparation failure to this run (see bind_prepare_failure).
+    prepare_parser.add_argument("--renderer-commit", default="")
+    prepare_parser.add_argument("--workflow-url", default="")
     prepare_parser.add_argument("--work-dir", required=True)
     prepare_parser.add_argument("--output", required=True)
     prepare_parser.set_defaults(func=prepare)

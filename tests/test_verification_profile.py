@@ -165,6 +165,52 @@ class VerificationProfileTests(unittest.TestCase):
         self.assertEqual(values["render_timeout"], "1450")
         self.assertEqual(values["budget"], "82800")
 
+    def test_baif_profile_is_operator_provided_shared_capacity(self):
+        from scripts.verification_profile import require_operator_dispatch
+        identifier = "palomar-baif-c8a-48xlarge-v1"
+        profile = load_profile(identifier)
+        runner = profile["runner"]
+        self.assertEqual(runner["provider"], "baif-self-hosted")
+        self.assertEqual(runner["labels"], [identifier])
+        # All of the shared host's CPUs, unpinned, and its 200 GiB slice ceiling.
+        self.assertEqual(runner["minimum_cpus"], 192)
+        self.assertEqual(profile["limits"]["minimum_host_memory_bytes"], 200 * 1024**3)
+        self.assertEqual(profile["limits"]["job_timeout_minutes"], 24 * 60)
+        self.assertEqual(profile["limits"]["execution_budget_seconds"], 23 * 60 * 60)
+        with tempfile.TemporaryDirectory() as raw, \
+             mock.patch("scripts.verification_profile.platform.machine", return_value="x86_64"), \
+             mock.patch("scripts.verification_profile.effective_cpu_count", return_value=191), \
+             self.assertRaisesRegex(VerificationProfileError, "requires 192"):
+            check_host(profile, Path(raw))
+        with tempfile.TemporaryDirectory() as raw, \
+             mock.patch("scripts.verification_profile.platform.machine", return_value="x86_64"), \
+             mock.patch("scripts.verification_profile.effective_cpu_count", return_value=192), \
+             mock.patch("scripts.verification_profile.effective_memory_bytes",
+                        return_value=200 * 1024**3 - 1), \
+             self.assertRaisesRegex(VerificationProfileError, "memory bytes"):
+            check_host(profile, Path(raw))
+        dispatch = {"GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "GITHUB_REPOSITORY": "PalomarRegistry/PalomarSubmission"}
+        require_operator_dispatch(profile, dispatch)
+        for name, environment in {
+            "pull request": {**dispatch, "GITHUB_EVENT_NAME": "pull_request"},
+            "push": {**dispatch, "GITHUB_EVENT_NAME": "push"},
+            "foreign reusable caller": {**dispatch, "GITHUB_REPOSITORY": "someone/fork"},
+        }.items():
+            with self.subTest(name=name), self.assertRaisesRegex(VerificationProfileError, "operator-only"):
+                require_operator_dispatch(profile, environment)
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "dispatched"
+            subprocess.run(
+                [sys.executable, "scripts/verification_profile.py", "--resolve", "--profile", identifier],
+                check=True, env={**os.environ, "GITHUB_OUTPUT": str(output), **dispatch},
+            )
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(json.loads(values["labels"]), [identifier])
+        self.assertEqual(values["provider"], "baif-self-hosted")
+        self.assertEqual(values["timeout"], "1440")
+        self.assertEqual(values["budget"], "82800")
+
     def test_long_profile_budget_raises_the_per_phase_ceiling(self):
         code = (
             "from scripts import verify_submission as v; "
@@ -212,11 +258,35 @@ class VerificationProfileTests(unittest.TestCase):
         self.assertIn("poweroff", refuse)
         self.assertNotIn("exit", refuse)
 
+    def test_baif_runner_hook_admits_only_verify_and_render_dispatches(self):
+        import re
+        hook = Path("ops/baif-runner/job-started.sh").read_text()
+        admitted = set(re.findall(r'"\$workflows/([a-z-]+\.yml)@refs/heads/main:([a-z_]+)"\)', hook))
+        self.assertEqual(admitted, {("submission.yml", "verify"), ("render-challenge.yml", "render")})
+        self.assertIn('[[ "$event" == workflow_dispatch ]]', hook)
+        self.assertIn('[[ "${GITHUB_REF:-}" == refs/heads/main ]]', hook)
+        # No root on a shared host: a refusal kills this user's runner instead
+        # of powering anything off, and never returns.
+        refuse = hook.split("refuse() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("pkill -KILL -u", refuse)
+        self.assertNotIn("sudo", hook)
+        self.assertNotIn("poweroff", hook)
+        self.assertNotIn("exit", refuse)
+        # The loop installs exactly this hook, and the host keeps the profile's ceiling.
+        loop = Path("ops/baif-runner/loop.sh").read_text()
+        self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/palomar-runner/job-started.sh", loop)
+        setup = Path("ops/baif-runner/setup-host.sh").read_text()
+        profile = load_profile("palomar-baif-c8a-48xlarge-v1")
+        self.assertIn(f"LABEL={profile['id']}", setup)
+        self.assertEqual(profile["limits"]["minimum_host_memory_bytes"], 200 * 1024**3)
+        self.assertIn("MEMORY_MAX=200G", setup)
+
     def test_catalogue_is_validated_by_shape(self):
         from scripts.verification_profile import load_catalogue
         good = json.loads(Path("execution-profiles.json").read_text())
         namespace = good["profiles"]["palomar-namespace-16x32-v1"]
         aws = good["profiles"]["palomar-aws-r7i-16xlarge-v1"]
+        baif = good["profiles"]["palomar-baif-c8a-48xlarge-v1"]
         feature = "namespace-features:container.privileged=true"
         bad_cases = {
             "unknown default": {**good, "default": "palomar-other-v1"},
@@ -233,6 +303,13 @@ class VerificationProfileTests(unittest.TestCase):
                 **aws, "runner": {k: v for k, v in aws["runner"].items() if k != "minimum_cpus"},
             }}},
             "aws as default": {**good, "default": "palomar-aws-r7i-16xlarge-v1"},
+            "baif as default": {**good, "default": "palomar-baif-c8a-48xlarge-v1"},
+            "baif label under the aws provider": {**good, "profiles": {"palomar-baif-c8a-48xlarge-v1": {
+                **baif, "runner": {**baif["runner"], "provider": "aws-self-hosted"},
+            }}},
+            "aws label under the baif provider": {**good, "profiles": {"palomar-aws-r7i-16xlarge-v1": {
+                **aws, "runner": {**aws["runner"], "provider": "baif-self-hosted"},
+            }}},
             "unknown provider": {**good, "profiles": {"palomar-namespace-16x32-v1": {
                 **namespace, "runner": {**namespace["runner"], "provider": "self-hosted"},
             }}},
