@@ -1,4 +1,4 @@
-"""Materialize maintainer-pinned con-ron updates independently of the compiler.
+"""Materialize maintainer-pinned checker updates independently of the compiler.
 
 Only the manifest shipped with this verifier can select an update. Submitted
 Lake files, environment variables and configuration cannot choose a checker.
@@ -36,16 +36,20 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def revision_manifest() -> dict[str, dict[str, str]]:
+def checker_manifest() -> dict[str, Any]:
     document = json.loads(MANIFEST.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    if set(document) != {"schema_version", "con_ron"} or document["schema_version"] != 1:
+    if (
+        set(document) != {"schema_version", "con_ron", "nanoda_stack_retry"}
+        or document["schema_version"] != 2
+    ):
         raise ValueError("unsupported checker revision manifest")
     revisions = document["con_ron"]
     if not isinstance(revisions, dict):
         raise ValueError("checker revisions must be keyed by exact source toolchain")
-    for source, revision in revisions.items():
+    for source in revisions:
         if not source.startswith("leanprover/lean4:") or not TAG.fullmatch(source.split(":")[-1]):
             raise ValueError("invalid checker source toolchain")
+    for revision in (*revisions.values(), document["nanoda_stack_retry"]):
         if not isinstance(revision, dict) or set(revision) != {
             "release_tag", "release_commit", "archive_sha256", "binary_sha256",
         }:
@@ -55,7 +59,11 @@ def revision_manifest() -> dict[str, dict[str, str]]:
         for field, length in (("release_commit", 40), ("archive_sha256", 64), ("binary_sha256", 64)):
             if not re.fullmatch(r"[0-9a-f]{" + str(length) + "}", revision[field]):
                 raise ValueError(f"invalid checker {field}")
-    return revisions
+    return document
+
+
+def revision_manifest() -> dict[str, dict[str, str]]:
+    return checker_manifest()["con_ron"]
 
 
 def selected_revision(toolchain: str) -> dict[str, str] | None:
@@ -64,7 +72,8 @@ def selected_revision(toolchain: str) -> dict[str, str] | None:
 
 def verify_release_commits(resolve: Callable[[str, str], str]) -> None:
     """CI authenticates every mapped release, including non-fixture toolchains."""
-    releases = {(value["release_tag"], value["release_commit"]) for value in revision_manifest().values()}
+    revisions = [*revision_manifest().values(), checker_manifest()["nanoda_stack_retry"]]
+    releases = {(value["release_tag"], value["release_commit"]) for value in revisions}
     for tag, commit in sorted(releases):
         if resolve("leanprover/lean4", tag) != commit:
             raise ValueError(f"pinned checker release commit disagrees with the official tag {tag}")
@@ -72,9 +81,26 @@ def verify_release_commits(resolve: Callable[[str, str], str]) -> None:
 
 def materialize_checker(toolchain: str, bundled: Path, destination: Path) -> tuple[Path, dict[str, Any]]:
     """Return the actual executable and public provenance; never fall back on failure."""
+    return _materialize(toolchain, bundled, destination, "con-ron", lambda: selected_revision(toolchain))
+
+
+def materialize_nanoda_retry(
+    toolchain: str, bundled: Path, destination: Path, *, stack_supported: bool,
+) -> tuple[Path, dict[str, Any]]:
+    """Keep the bundled checker when it supports the retry configuration."""
+    return _materialize(
+        toolchain, bundled, destination, "nanoda_bin",
+        lambda: None if stack_supported else checker_manifest()["nanoda_stack_retry"],
+    )
+
+
+def _materialize(
+    toolchain: str, bundled: Path, destination: Path, executable_name: str,
+    select: Callable[[], dict[str, str] | None],
+) -> tuple[Path, dict[str, Any]]:
     archive = None
     try:
-        revision = selected_revision(toolchain)
+        revision = select()
         if revision is None:
             return bundled, {"kind": "bundled", "source_toolchain": toolchain}
         if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -88,13 +114,13 @@ def materialize_checker(toolchain: str, bundled: Path, destination: Path) -> tup
         # The archive is authenticated before parsing, and only this exact
         # member is written to stdout. tar never extracts paths onto the host.
         completed = subprocess.run(
-            ["tar", "--zstd", "-xOf", str(archive), "--", f"{stem}/bin/con-ron"],
+            ["tar", "--zstd", "-xOf", str(archive), "--", f"{stem}/bin/{executable_name}"],
             capture_output=True, check=True, timeout=300,
         )
         binary = completed.stdout
         if hashlib.sha256(binary).hexdigest() != revision["binary_sha256"]:
             raise DownloadAuthenticationError("checker binary checksum mismatch")
-        executable = destination / "con-ron"
+        executable = destination / executable_name
         executable.write_bytes(binary)
         executable.chmod(0o555)
         return executable.resolve(), {

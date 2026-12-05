@@ -76,6 +76,10 @@ PROTECTED_KERNELS = (("nanoda", "nanoda_bin"), ("con-ron", "con-ron"))
 # on representative large exports before changing it.
 CON_RON_JOBS = 2
 CON_RON_REPLAY_SECONDS = 30 * 60
+# A single large stack bounds the retry's stack demand independently of the
+# runner's CPU count. Keep the ordinary checker invocation on the fast path.
+NANODA_RETRY_STACK_BYTES = 1024**3
+NANODA_STACK_CONFIG_MINIMUM = "leanprover/lean4:v4.37.0-rc1"
 # The toolchain binaries a verification runs, each digested into the record.
 TOOLCHAIN_TOOLS = ("lake", "lean", "leanexport", "leanchecker", "nanoda_bin", "con-ron")
 BWRAP_SOURCE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
@@ -5392,6 +5396,88 @@ def replay_con_ron(
     return result
 
 
+def replay_nanoda(
+    *, binary: Path, solution_export: Path, scratch: Path, permitted_axioms: list[str],
+    lean_prefix: Path, environment: dict[str, str], tools: dict[Path, str],
+) -> subprocess.CompletedProcess[str]:
+    """Check a frozen export with one large worker, under the judge-only policy."""
+    scratch.mkdir(parents=True)
+    config = scratch / "nanoda.json"
+    write_json(config, {
+        "use_stdin": False,
+        "export_file_path": str(solution_export.resolve()),
+        "permitted_axioms": permitted_axioms,
+        "unpermitted_axiom_hard_error": False,
+        "nat_extension": True,
+        "string_extension": True,
+        "num_threads": 1,
+        "stack_size_bytes": NANODA_RETRY_STACK_BYTES,
+    })
+    return sandboxed_run(
+        [str(binary), str(config)], cwd=scratch,
+        environment={name: environment[name] for name in ("LANG", "LC_ALL") if name in environment},
+        writable_directories=[],
+        readable_paths=[config, solution_export.resolve(), *system_readable_paths()],
+        executable_paths=sorted({binary.resolve(), lean_prefix, *(
+            path.resolve() for path in (
+                Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"),
+                Path("/run/current-system/sw"), Path("/nix/store"),
+            ) if path.exists()
+        )}),
+        tools={**tools, config.resolve(): sha256(config)},
+        timeout=EXECUTION_BUDGET_SECONDS,
+        check=False,
+    )
+
+
+def check_nanoda_retry(
+    *, binary: Path, solution_export: Path, work: Path, permitted_axioms: list[str],
+    lean_prefix: Path, environment: dict[str, str], tools: dict[Path, str],
+) -> dict[str, Any]:
+    """Prove the selected checker works on controls before judging the export."""
+    preflight = work / "comparator-preflight" / "exports"
+    scratch = work / "nanoda-stack-retry"
+    for filename, expected in (
+        ("PalomarPreflightSolution.export", True),
+        ("PalomarPreflightIllTyped.export", False),
+    ):
+        fixture = preflight / filename
+        verify_export(fixture)
+        proc = replay_nanoda(
+            binary=binary, solution_export=fixture, scratch=scratch / filename,
+            permitted_axioms=sorted(STANDARD_AXIOMS), lean_prefix=lean_prefix,
+            environment=environment, tools={**tools, fixture.resolve(): sha256(fixture)},
+        )
+        if (proc.returncode == 0) != expected or (
+            not expected and (
+                proc.returncode not in {1, 101, 134} or
+                "stack overflow" in proc.stderr or "bwrap:" in proc.stderr
+            )
+        ):
+            raise VerificationError(
+                f"NanoDa stack retry failed its {filename} control",
+                code="palomar.comparator_preflight_failed", owner="palomar",
+                detail=comparator_failure_excerpt(proc.stderr),
+            )
+    proc = replay_nanoda(
+        binary=binary, solution_export=solution_export, scratch=scratch / "solution",
+        permitted_axioms=permitted_axioms, lean_prefix=lean_prefix, environment=environment, tools=tools,
+    )
+    if proc.returncode != 0:
+        raise VerificationError(
+            f"NanoDa did not accept the Solution on the single large-stack retry (exit {proc.returncode})",
+            code="palomar.kernel_disagreement", owner="palomar",
+            detail=comparator_failure_excerpt(proc.stderr),
+        )
+    config = scratch / "solution" / "nanoda.json"
+    return {
+        "argv": [str(binary), str(config)],
+        "configuration": json.loads(config.read_text(encoding="utf-8")),
+        "config_sha256": sha256(config),
+        "exit_code": proc.returncode,
+    }
+
+
 def strip_primitive_list_comments(text: str) -> str | None:
     """`text` with its Lean comments replaced by spaces, or None if it cannot be read.
 
@@ -6197,7 +6283,8 @@ def execute(args: argparse.Namespace) -> int:
         bundled = toolchain_tools(lean_prefix)
         if bundled["lean"] != lean or bundled["lake"] != lake:
             raise VerificationError("the Lean and Lake on PATH are not the selected toolchain's")
-        from scripts.checker_updates import materialize_checker
+        from scripts.checker_updates import materialize_checker, materialize_nanoda_retry
+        from scripts.kernel_outcomes import nanoda_stack_overflow
 
         bundled["con-ron"], report["con_ron_checker"] = materialize_checker(
             report["lean_toolchain"], bundled["con-ron"], work / "trusted-checker-update"
@@ -6709,6 +6796,52 @@ def execute(args: argparse.Namespace) -> int:
         log = (proc.stdout + "\n" + proc.stderr).strip()
         report["comparator_log_tail"] = log[-20000:]
         verdict = comparator_verdict(proc.returncode, log)
+        if verdict is not None and verdict.code == "palomar.kernel_disagreement" and nanoda_stack_overflow(
+            proc.returncode, log
+        ):
+            # Reuse the two immutable exports, not a second candidate build.
+            # The retry cannot turn a failed check into acceptance without
+            # a successful Comparator run AND successful independent replay.
+            report["nanoda_stack_retry"] = {
+                "initial_log_tail": log[-4000:],
+                "initial_binary_sha256": report["tool_digests"]["nanoda_bin"],
+                "initial_protected_config_sha256": report["protected_config_sha256"],
+            }
+            report["stage"] = "nanoda-stack-retry"
+            guarded_write()
+            retry_config = work / "protected-comparator-retry.json"
+            write_json(retry_config, {**protected_config, "external_kernels": {}})
+            validate_protected_comparator_config(retry_config, kernels={})
+            tools[retry_config.resolve()] = sha256(retry_config)
+            proc = judge_exports(
+                lake=lake, config=retry_config, challenge_export=challenge_export,
+                solution_export=solution_export, scratch=work / "judge-stack-retry",
+                bwrap=bwrap, lean_prefix=lean_prefix, environment=env, tools=tools,
+                timeout=EXECUTION_BUDGET_SECONDS,
+            )
+            log = (proc.stdout + "\n" + proc.stderr).strip()
+            report["comparator_log_tail"] = log[-20000:]
+            verdict = comparator_verdict(proc.returncode, log)
+            if verdict is not None:
+                return stop(verdict, "nanoda-stack-retry")
+            _deadline_timeout(EXECUTION_BUDGET_SECONDS, ["nanoda-stack-retry"])
+            source_toolchain = report["lean_toolchain"]
+            binary, provenance = materialize_nanoda_retry(
+                source_toolchain, bundled["nanoda_bin"], work / "trusted-nanoda-update",
+                stack_supported=parse_lean_version(source_toolchain, TOOLCHAIN_RE)
+                >= parse_lean_version(NANODA_STACK_CONFIG_MINIMUM, TOOLCHAIN_RE),
+            )
+            tools[binary.resolve()] = sha256(binary)
+            retry = check_nanoda_retry(
+                binary=binary, solution_export=solution_export, work=work,
+                permitted_axioms=protected_config["permitted_axioms"],
+                lean_prefix=lean_prefix, environment=env, tools=tools,
+            )
+            report["nanoda_stack_retry"].update(retry, checker=provenance)
+            report["tool_digests"]["nanoda_bin"] = tools[binary.resolve()]
+            report["protected_config_sha256"] = tools[retry_config.resolve()]
+            report["protected_config"] = retry_config.read_text(encoding="utf-8")
+            kernels = {"nanoda": retry["argv"]}
         if verdict is not None:
             return stop(verdict, "comparator")
 

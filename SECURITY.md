@@ -237,7 +237,14 @@ transcript carries one of the comparator's own comparison or axiom verdicts,
 or Lean's own kernel refused the proof. The comparator says "rejected" for
 every nonzero kernel exit, a crash included, so Lean's kernel is the arbiter:
 an independent kernel failing while Lean's accepts is recorded as a kernel
-disagreement for Palomar to examine, and a `bwrap:` failure of a nested
+disagreement for Palomar to examine. A narrowly recognized NanoDa worker-stack
+abort can authorize one retry, never a successful verdict. Comparator and Lean
+must accept the same protected exports again. A sandbox exposing no candidate
+source, network, or writable host paths then requires NanoDa to accept the
+exact same Solution export, after positive and ill-typed negative controls.
+The trusted verifier supplies the fixed one-worker, 1 GiB configuration and
+selects the stock checker; neither is controlled by the submission. All phases
+remain within the existing cgroup limits and job deadline. A `bwrap:` failure of a nested
 sandbox or any other unexplained stop is Palomar's to retry, never the
 submitter's. Every marker is matched at the start of its own line, and
 declaration names may not carry control characters, because the transcript
