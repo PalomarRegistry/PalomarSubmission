@@ -20,7 +20,8 @@ them alongside the declarations; that list is read from the toolchain's own
 source rather than copied (the quotient additions `builtinTargets` makes when
 `Quot.sound` is permitted are held in Palomar), and an export that lacked one
 would fail a valid proof.
-The parser accepts only a single literal array of quoted names, each
+The parser accepts only a single literal array of quoted names that
+leanexport can decode (Lean 4.38 adds `ByteArray.getAsNat!`), each
 optionally wrapped in a Boolean `set_option linter.<name> ... in` (Lean 4.37
 writes `String.mk` that way), and refuses any other shape. The Lean release
 primitive targets workflow runs it over every supported release tag daily.

@@ -23,7 +23,7 @@ class ReleasePrimitiveTargetTests(unittest.TestCase):
         )
 
     def test_released_lists_pass_and_an_unparseable_one_fails(self):
-        for release in ("v4.36.0", "v4.37.0-rc1"):
+        for release in ("v4.36.0", "v4.37.0-rc1", "v4.38.0-rc1"):
             with self.subTest(release=release):
                 text = (FIXTURES / f"{release}.txt").read_bytes()
                 self.assertEqual(release_problems(release, text), [])

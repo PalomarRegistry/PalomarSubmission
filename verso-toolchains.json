@@ -3,9 +3,9 @@
   "repository": "PalomarRegistry/verso",
   "upstream_repository": "leanprover/verso",
   "window": [
-    "v4.36.0",
-    "v4.37.0-rc2",
-    "v4.37.0"
+    "v4.37.0",
+    "v4.37.1",
+    "v4.38.0-rc1"
   ],
   "required_fixes": [
     {
@@ -96,6 +96,28 @@
       "base_tag": "v4.37.0",
       "base_commit": "df1f1b371ac1dddb9f817ac91e54f4745ab6e0df",
       "commit": "df1f1b371ac1dddb9f817ac91e54f4745ab6e0df",
+      "fixes": [
+        "cb7dc84d54b69269254bf4390a2e53db49a0e26f",
+        "c972ba0d2869af8498224497e7fd352ca2d6eae6",
+        "2cf1199d3f0859536d6e656e30d754925804fb56"
+      ]
+    },
+    "v4.37.1": {
+      "branch": "palomar/v4.37.1",
+      "base_tag": "v4.37.0",
+      "base_commit": "df1f1b371ac1dddb9f817ac91e54f4745ab6e0df",
+      "commit": "df1f1b371ac1dddb9f817ac91e54f4745ab6e0df",
+      "fixes": [
+        "cb7dc84d54b69269254bf4390a2e53db49a0e26f",
+        "c972ba0d2869af8498224497e7fd352ca2d6eae6",
+        "2cf1199d3f0859536d6e656e30d754925804fb56"
+      ]
+    },
+    "v4.38.0-rc1": {
+      "branch": "palomar/v4.38.0-rc1",
+      "base_tag": "v4.38.0-rc1",
+      "base_commit": "80551c0bc4ff3bdf8c7f5b7f64f801f306dc1ab9",
+      "commit": "80551c0bc4ff3bdf8c7f5b7f64f801f306dc1ab9",
       "fixes": [
         "cb7dc84d54b69269254bf4390a2e53db49a0e26f",
         "c972ba0d2869af8498224497e7fd352ca2d6eae6",
