@@ -127,9 +127,10 @@ class NoSourceNamesInRunSurfacesTests(unittest.TestCase):
     def test_public_runs_keep_their_artifacts_for_400_days(self):
         # Registration reads the report and render back long after the run;
         # an expired report cannot be regenerated once the run is 30 days old.
+        public = "github.repository == 'PalomarRegistry/PalomarSubmission' && 400"
         expected = {
-            "submission.yml": "${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 90 }}",
-            "render-challenge.yml": "${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 30 }}",
+            "submission.yml": "${{ " + public + " || 90 }}",
+            "render-challenge.yml": "${{ " + public + " || 30 }}",
         }
         for name in WORKFLOWS:
             with self.subTest(name):
