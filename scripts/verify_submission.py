@@ -5643,10 +5643,12 @@ def primitive_targets(lean_prefix: Path) -> list[str]:
         # option, or anything else before the name, is still refused.
         name = re.fullmatch(
             r"(?:set_option[ \t]+linter\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
-            r"[ \t]+(?:true|false)[ \t]+in[ \t]+)?``([A-Za-z_][A-Za-z0-9_'.]*)",
+            r"[ \t]+(?:true|false)[ \t]+in[ \t]+)?``([A-Za-z_][A-Za-z0-9_'.!?]*)",
             item,
         )
-        if name is None:
+        # Lean 4.38 adds `ByteArray.getAsNat!`: `!` and `?` are identifier
+        # characters, and the name must still be one leanexport can decode.
+        if name is None or not valid_export_target_name(name.group(1)):
             raise refusal
         names.append(name.group(1))
     if not names or len(set(names)) != len(names):

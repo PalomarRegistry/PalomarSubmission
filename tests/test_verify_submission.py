@@ -5359,8 +5359,8 @@ class LakeComparatorTests(unittest.TestCase):
 
     def test_every_released_primitive_list_format_is_read_exactly(self):
         # Verbatim `primitiveTargets` excerpts: v4.35.0-rc2 through v4.36.0
-        # share the v4.36.0 text; v4.37.0-rc1 wraps `String.mk` in
-        # `set_option linter.deprecated false in`.
+        # share the v4.36.0 text; v4.37.0-rc1 through v4.37.1 wrap `String.mk`
+        # in `set_option linter.deprecated false in`.
         expected = [
             "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.gcd", "Nat.div", "Nat.mod",
             "Nat.beq", "Nat.ble", "Nat.land", "Nat.lor", "Nat.xor", "Nat.shiftLeft",
@@ -5380,6 +5380,32 @@ class LakeComparatorTests(unittest.TestCase):
                 "    set_option linter.deprecated false in ``String.mk,\n",
                 (fixtures / "v4.37.0-rc1.txt").read_text(encoding="utf-8"),
             )
+            # v4.38.0-rc1 appends the byte array literal primitives, one of
+            # them with a `!` in its name.
+            excerpt = (fixtures / "v4.38.0-rc1.txt").read_text(encoding="utf-8")
+            source.write_text(f"namespace Lake\n\n{excerpt}  pure #[]\n")
+            self.assertEqual(
+                verifier.primitive_targets(prefix),
+                [*expected, "ByteArray", "ByteArray.size", "ByteArray.getAsNat!", "UInt8",
+                 "UInt8.ofNat", "Array", "Array.mk"],
+            )
+
+    def test_a_primitive_name_leanexport_cannot_decode_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = self.toolchain(Path(directory))
+            source = prefix / "src" / "lean" / "lake" / "Lake" / "CLI" / "Check.lean"
+            head = "def primitiveTargets : M (Array Lean.Name) := do\n  return #[\n    ``Nat.add,\n"
+            tail = "  ]\ndef builtinTargets := 0\n"
+            source.write_text(head + "    ``Option.get!,\n    ``Nat.isPowerOfTwo?\n" + tail)
+            self.assertEqual(
+                verifier.primitive_targets(prefix), ["Nat.add", "Option.get!", "Nat.isPowerOfTwo?"]
+            )
+            for entry in ("``Nat..add", "``Nat.add.", "``Nat.!add"):
+                with self.subTest(entry=entry):
+                    source.write_text(head + f"    {entry}\n" + tail)
+                    with self.assertRaises(VerificationError) as raised:
+                        verifier.primitive_targets(prefix)
+                    self.assertEqual(raised.exception.code, "palomar.toolchain_unrecognised")
 
     def test_only_a_boolean_linter_option_may_wrap_a_primitive_name(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -5470,7 +5496,7 @@ class LakeComparatorTests(unittest.TestCase):
         primitives = verifier.primitive_targets(lean.parent.parent)
         self.assertEqual(primitives[:3], ["Nat.add", "Nat.sub", "Nat.mul"])
         self.assertIn("eagerReduce", primitives)
-        self.assertEqual(primitives[-1], "outParam")
+        self.assertIn("outParam", primitives)
         self.assertNotIn("Nat.zero", primitives)
         self.assertIn("String.mk", primitives)
 
