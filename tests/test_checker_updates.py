@@ -18,16 +18,16 @@ OLDER_TOOLCHAINS = (
 
 
 class CheckerUpdatesTests(unittest.TestCase):
-    def test_every_toolchain_older_than_the_pinned_release_gets_its_checkers(self):
+    def test_every_toolchain_older_than_the_pinned_release_gets_its_checker(self):
         for tag in OLDER_TOOLCHAINS:
             revision = checker_updates.selected_revision(f"leanprover/lean4:{tag}")
             self.assertEqual(revision["release_tag"], "v4.37.0-rc2", tag)
-            self.assertEqual(set(revision["binary_sha256"]), {"con-ron", "con-leche"})
+            self.assertEqual(set(revision["binary_sha256"]), {"con-ron"})
         for source in ("leanprover/lean4:v4.37.0-rc2", "custom/lean4:v4.35.0", "v4.35.0"):
             self.assertIsNone(checker_updates.selected_revision(source))
 
     def test_authenticated_archive_and_binaries_are_all_required_and_errors_never_fall_back(self):
-        binaries = {"con-ron": b"authenticated con-ron", "con-leche": b"authenticated con-leche"}
+        binaries = {"con-ron": b"authenticated con-ron"}
         revision = copy.deepcopy(checker_updates.selected_revision("leanprover/lean4:v4.35.0"))
         revision["binary_sha256"] = {
             name: hashlib.sha256(binary).hexdigest() for name, binary in binaries.items()
@@ -39,7 +39,7 @@ class CheckerUpdatesTests(unittest.TestCase):
             self.assertTrue(url.endswith("/v4.37.0-rc2/lean-4.37.0-rc2-linux.tar.zst"))
             destination.write_bytes(b"verified archive")
 
-        for tampered in (None, "con-ron", "con-leche"):
+        for tampered in (None, "con-ron"):
             def extract(argv, tampered=tampered, **kwargs):
                 name = argv[-1].rsplit("/", 1)[-1]
                 content = b"different checker" if name == tampered else binaries[name]
@@ -56,7 +56,7 @@ class CheckerUpdatesTests(unittest.TestCase):
                 root = Path(raw)
                 if tampered is None:
                     paths, provenance = checker_updates.materialize_checkers(
-                        "source", {"con-ron": root / "old", "con-leche": None}, root / "new"
+                        "source", {"con-ron": root / "old"}, root / "new"
                     )
                     for name, binary in binaries.items():
                         self.assertEqual(paths[name].read_bytes(), binary)
@@ -67,33 +67,31 @@ class CheckerUpdatesTests(unittest.TestCase):
                         self.assertEqual(provenance[name]["release_tag"], "v4.37.0-rc2")
                     self.assertEqual(
                         [call.args[0][-1] for call in run.call_args_list],
-                        ["lean-4.37.0-rc2-linux/bin/con-ron", "lean-4.37.0-rc2-linux/bin/con-leche"],
+                        ["lean-4.37.0-rc2-linux/bin/con-ron"],
                     )
                 else:
                     with self.assertRaises(VerificationError) as error:
                         checker_updates.materialize_checkers(
-                            "source", {"con-ron": root / "old", "con-leche": None}, root / "new"
+                            "source", {"con-ron": root / "old"}, root / "new"
                         )
                     self.assertEqual(error.exception.code, "palomar.checker_authentication_failed")
                     self.assertFalse(error.exception.retryable)
                     self.assertFalse((root / "new" / "con-ron").exists())
-                    self.assertFalse((root / "new" / "con-leche").exists())
                 self.assertFalse((root / "new" / "release.tar.zst").exists())
 
-    def test_an_unpinned_toolchain_must_bundle_both_checkers(self):
+    def test_an_unpinned_toolchain_must_bundle_con_ron(self):
         with tempfile.TemporaryDirectory() as raw:
             prefix = Path(raw)
             (prefix / "bin").mkdir()
-            for name in ("con-ron", "con-leche"):
-                (prefix / "bin" / name).write_bytes(b"#!/bin/sh\n")
-                os.chmod(prefix / "bin" / name, 0o755)
+            (prefix / "bin" / "con-ron").write_bytes(b"#!/bin/sh\n")
+            os.chmod(prefix / "bin" / "con-ron", 0o755)
             found = checker_updates.bundled_checkers(prefix)
             paths, provenance = checker_updates.materialize_checkers(
                 "leanprover/lean4:v4.38.0", found, prefix / "new"
             )
             self.assertEqual(paths, found)
-            self.assertEqual(provenance["con-leche"]["kind"], "bundled")
-            (prefix / "bin" / "con-leche").unlink()
+            self.assertEqual(provenance["con-ron"]["kind"], "bundled")
+            (prefix / "bin" / "con-ron").unlink()
             with self.assertRaises(VerificationError) as error:
                 checker_updates.materialize_checkers(
                     "leanprover/lean4:v4.38.0", checker_updates.bundled_checkers(prefix), prefix / "new"
@@ -104,9 +102,9 @@ class CheckerUpdatesTests(unittest.TestCase):
         document = json.loads(checker_updates.MANIFEST.read_text())
         for field, value in (
             ("release_tag", "../../candidate"), ("binary_sha256", ""), ("url", "evil"),
-            ("binary_sha256", {"con-ron": "0" * 64}),
-            ("binary_sha256", {"con-ron": "0" * 64, "con-leche": "0" * 64, "nanoda": "0" * 64}),
-            ("binary_sha256", {"con-ron": "0" * 64, "con-leche": "../evil"}),
+            ("binary_sha256", {}),
+            ("binary_sha256", {"con-ron": "0" * 64, "con-leche": "0" * 64}),
+            ("binary_sha256", {"con-ron": "../evil"}),
         ):
             broken = copy.deepcopy(document)
             broken["checkers"]["leanprover/lean4:v4.35.0"][field] = value

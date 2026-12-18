@@ -69,9 +69,11 @@ artifact as hostile. Its security-relevant sequence is:
    modules before candidate paths in the export's `LEAN_PATH`; candidate output
    cannot replace any of them, and the protected root cannot capture a sibling
    Solution under the submitted Challenge namespace. Require Lean's kernel and
-   a second kernel to accept the exported proof: con-ron, or con-leche from the
-   same release when con-ron cannot decide (time, memory, size, fuel or stack
-   limits, or an unsupported feature). Run NanoDa afterwards as an advisory
+   con-ron as a second kernel to accept the exported proof. When con-ron
+   cannot decide because of time, memory, size, fuel or stack limits, run it
+   once more with a larger worker stack and time limit; if it still cannot
+   decide, or it declines an unsupported feature, stop for Palomar to examine.
+   No other checker decides in its place. Run NanoDa afterwards as an advisory
    check whose capacity failures are reported, not blocking. Record only
    successful kernels and retain every attempt as bounded evidence. Any
    rejection remains blocking. Read the
@@ -187,8 +189,8 @@ permitted-axiom set, and runs the Solution export through the registered
 external kernels and Lean's own `leanchecker`, each inside a bubblewrap of its
 own. The submitted `enable_nanoda` compatibility field is non-authoritative
 and a submitted `external_kernels` is rejected: the verifier's protected
-configuration registers no external kernel (con-ron, con-leche and NanoDa
-replay the export separately afterwards),
+configuration registers no external kernel (con-ron and NanoDa replay the
+export separately afterwards),
 replaces the submitted Challenge module name with the canonical alias, and
 leaves the Solution and declaration selection unchanged. The comparator's
 nested sandboxes sit inside Palomar's outer judge policy, which binds no

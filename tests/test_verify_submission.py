@@ -3212,8 +3212,8 @@ review:
                 mock.patch(
                     "scripts.checker_updates.materialize_checkers",
                     side_effect=lambda _toolchain, bundled, _destination: (
-                        {name: bundled["con-ron"] for name in ("con-ron", "con-leche")},
-                        {name: {"kind": "bundled"} for name in ("con-ron", "con-leche")},
+                        {"con-ron": bundled["con-ron"]},
+                        {"con-ron": {"kind": "bundled"}},
                     ),
                 ),
                 mock.patch(

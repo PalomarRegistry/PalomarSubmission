@@ -5,14 +5,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# con-ron and con-leche share one exit-code contract (`--help` of both at
-# v4.37.0-rc2): 0 accepted, 1 rejected (a declaration is invalid), 2 declined
-# (an unsupported feature, or for con-ron a machine-word size limit), 3 bad
-# usage, malformed input or an internal failure. con-leche words a rejection
-# "invalid:" and some declines "not implemented yet:"; con-ron 4.37 also
-# words some rejections "invalid:".
+# con-ron's exit-code contract (`--help` at v4.37.0-rc2): 0 accepted, 1
+# rejected (a declaration is invalid), 2 declined (an unsupported feature, or
+# a machine-word size limit), 3 bad usage, malformed input or an internal
+# failure. con-ron 4.37 words some rejections "invalid:" and some declines
+# "not implemented yet:".
 VERDICT_WORDS = ("accepted ", "rejected: ", "invalid: ", "declined: ", "not implemented yet: ", "error: ")
-CHECKERS = ("con-ron", "con-leche")
+CHECKERS = ("con-ron",)
 # The Rust runtime's own words when a thread exhausts its stack. They are
 # printed by the runtime, not by the checker's verdict code.
 STACK_OVERFLOW_RE = re.compile(
@@ -56,7 +55,7 @@ def checker_outcome(name: str, returncode: int, stdout: str, stderr: str) -> dic
         if detail.startswith(("declined: ", "not implemented yet: ")):
             status = "declined"
             # con-ron's own machine-word limit (`CheckError::Native`) is a
-            # size limit of the port, not a feature con-leche lacks.
+            # size limit of the port, not an unsupported feature.
             reason = "size-limit" if "does not fit a 64-bit word" in detail else "unsupported-feature"
     elif returncode == 3 and line.startswith(f"{name}: error: fuel exhausted: "):
         status, reason = "declined", "fuel-exhausted"

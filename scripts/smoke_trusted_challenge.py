@@ -451,14 +451,13 @@ def main() -> int:
     verdict = comparator_verdict(comparison.returncode, log)
     if verdict is not None or "Your solution is okay!" not in log:
         raise VerificationError(f"cold-build lake comparator integration failed: {log[-4000:]}")
-    for name in ("con-ron", "con-leche"):
-        replay = replay_checker(
-            name, binary=checkers[name], solution_export=exports / "solution.export",
-            scratch=work / name, lean_prefix=lean_prefix,
-            environment=environment, tools=tools, timeout=1800,
-        )
-        if replay["status"] != "accepted":
-            raise VerificationError(f"cold-build {name} control was not accepted: {replay['detail']}")
+    replay = replay_checker(
+        "con-ron", binary=checkers["con-ron"], solution_export=exports / "solution.export",
+        scratch=work / "con-ron", lean_prefix=lean_prefix,
+        environment=environment, tools=tools, timeout=1800,
+    )
+    if replay["status"] != "accepted":
+        raise VerificationError(f"cold-build con-ron control was not accepted: {replay['detail']}")
 
     print(
         json.dumps(
@@ -470,9 +469,7 @@ def main() -> int:
                 "project_dependencies": len(packages),
                 "comparator": "pass",
                 "con_ron": "accepted",
-                "con_leche": "accepted",
                 "con_ron_checker": checker_provenance["con-ron"],
-                "con_leche_checker": checker_provenance["con-leche"],
             },
             indent=2,
         )

@@ -64,10 +64,12 @@ MAX_CORRECTION_BASELINE_BYTES = 2 * 1024 * 1024
 STANDARD_AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
 # `lake comparator` runs Lean's own kernel and no external kernel. The
 # mandatory second kernel is con-ron, replayed on the same protected export in
-# its own sandbox; when con-ron cannot decide (a time, size, fuel or stack
-# limit, or an unsupported feature), con-leche from the same release decides
-# instead. NanoDa then runs as an advisory checker. A maintainer-pinned
-# con-ron/con-leche release may be selected in `checker-revisions.json`.
+# its own sandbox. When con-ron cannot decide because it reached a time,
+# memory, size, fuel or stack limit, it runs once more with a much larger
+# worker stack and time limit; if it still cannot decide, verification stops
+# as Palomar's to examine. No other checker decides in its place. NanoDa then
+# runs as an advisory checker. A maintainer-pinned con-ron release may be
+# selected in `checker-revisions.json`.
 PROTECTED_KERNELS: tuple[tuple[str, str], ...] = ()
 # #157/#158 measured the 734 MB li2 export at about 10.7 GiB for the
 # comparator phase with 2 workers, versus 17.6 GiB with 4. Two leaves
@@ -77,11 +79,20 @@ PROTECTED_KERNELS: tuple[tuple[str, str], ...] = ()
 # parallelism implementation changes. Compare peak memory and runtime
 # on representative large exports before changing it.
 CON_RON_JOBS = 2
-# con-ron took 6,057 s on the four colour entry, where con-leche took 1,120 s.
-# con-ron's cap leaves con-leche at least as long again within the shared
-# deadline, so a slow con-ron hands over well before the job budget ends.
+# con-ron's first attempt is capped at an hour, and at half of what is left,
+# so its retry always has at least as long. con-ron took 6,057 s on the four
+# colour entry, so a slow proof needs the retry: it may use half of the time
+# then left, which on a 23-hour profile is many hours.
 CON_RON_REPLAY_SECONDS = 60 * 60
-CON_LECHE_REPLAY_SECONDS = 3 * 60 * 60
+# Both checkers honour LEAN_STACK_SIZE_KB for their worker threads. A
+# synthetic deep term overflowed at 1 GiB and passed at 4 GiB, so the retry
+# gives each worker 4 GiB. Stack pages count against the phase's memory only
+# when touched, but the workers' stacks together never get more than half of
+# the memory this job may use, so that the export itself still fits.
+CON_RON_RETRY_STACK_BYTES = 4 * 1024 ** 3
+# The non-verdicts a retry with more stack and time may cure. An unsupported
+# feature, or output con-ron does not recognise, is not retried.
+CON_RON_RETRY_REASONS = frozenset({"capacity", "size-limit", "fuel-exhausted", "stack-overflow"})
 # NanoDa is advisory and runs last. Its own caps keep a capacity failure (it
 # needed 249 GiB before failing at its 31-bit limit on one submission) from
 # consuming the run: a share of the worker's memory and half an hour.
@@ -310,6 +321,8 @@ SANDBOX_ENVIRONMENT = (
     "LAKE_PKG_URL_MAP",
     "COMPARATOR_BWRAP",
     "PALOMAR_PROTECTED_CHALLENGE_MODULE",
+    # Set only by the verifier, for con-ron's retry (CON_RON_RETRY_STACK_BYTES).
+    "LEAN_STACK_SIZE_KB",
 )
 
 
@@ -4803,6 +4816,7 @@ def source_matches_checkout(path: Path, package_dir: Path) -> bool:
         str(package_dir),
     ]
     env = os.environ.copy()
+    env.pop("LEAN_STACK_SIZE_KB", None)
     env.update(
         {
             "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -5371,15 +5385,33 @@ def _remaining_seconds() -> float | None:
 
 
 def con_ron_budget() -> int:
-    """con-ron's cap: its own limit, and never more than half of what is left.
+    """con-ron's first cap: its own limit, and never more than half of what is left.
 
-    Whatever con-ron does not use stays available to con-leche, so a con-ron
-    that runs out of time always leaves con-leche at least as long.
+    Whatever the first attempt does not use stays available to the retry, so
+    a first attempt that runs out of time always leaves the retry at least
+    as long.
     """
     remaining = _remaining_seconds()
     if remaining is None:
         return CON_RON_REPLAY_SECONDS
     return max(0, min(CON_RON_REPLAY_SECONDS, int((remaining - REPORT_RESERVE_SECONDS) // 2)))
+
+
+def con_ron_retry_budget() -> int:
+    """The retry's cap: half of what is left, so it scales with the execution profile.
+
+    The other half stays for the advisory NanoDa and the report.
+    """
+    remaining = _remaining_seconds()
+    if remaining is None:
+        return EXECUTION_BUDGET_SECONDS // 2
+    return max(0, int((remaining - REPORT_RESERVE_SECONDS) // 2))
+
+
+def con_ron_retry_stack_kb() -> int:
+    """Each retry worker's stack: 4 GiB, or less when the job's memory is small."""
+    memory_share = effective_memory_bytes() // (2 * CON_RON_JOBS)
+    return max(1, min(CON_RON_RETRY_STACK_BYTES, memory_share) // 1024)
 
 
 def _replay_executable_paths(binary: Path, lean_prefix: Path) -> list[Path]:
@@ -5393,14 +5425,16 @@ def _replay_executable_paths(binary: Path, lean_prefix: Path) -> list[Path]:
 
 def replay_checker(
     name: str, *, binary: Path, solution_export: Path, scratch: Path, lean_prefix: Path,
-    environment: dict[str, str], tools: dict[Path, str], timeout: int,
+    environment: dict[str, str], tools: dict[Path, str], timeout: int, stack_kb: int | None = None,
 ) -> dict[str, Any]:
-    """Replay the protected export with con-ron or con-leche in its own sandbox.
+    """Replay the protected export with con-ron in its own sandbox.
 
     This process has no candidate sources, writable paths or nested namespace
     permission. Running out of time or memory is the checker's capacity
     failure (`declined`), never a verdict; a mandatory phase's resource
-    failure must still leave verification inconclusive.
+    failure must still leave verification inconclusive. `stack_kb` sets the
+    worker threads' stack through LEAN_STACK_SIZE_KB; otherwise the checker's
+    default applies.
     """
     from scripts.kernel_outcomes import checker_outcome
 
@@ -5412,9 +5446,12 @@ def replay_checker(
             timeout = min(timeout, int(remaining) - REPORT_RESERVE_SECONDS)
         if timeout < 1:
             raise subprocess.TimeoutExpired(argv, timeout)
+        replay_environment = {key: environment[key] for key in ("LANG", "LC_ALL") if key in environment}
+        if stack_kb is not None:
+            replay_environment["LEAN_STACK_SIZE_KB"] = str(stack_kb)
         proc = sandboxed_run(
             argv, cwd=scratch,
-            environment={key: environment[key] for key in ("LANG", "LC_ALL") if key in environment},
+            environment=replay_environment,
             writable_directories=[], readable_paths=[solution_export.resolve(), *system_readable_paths()],
             executable_paths=_replay_executable_paths(binary, lean_prefix), tools=tools,
             timeout=timeout, check=False,
@@ -5425,6 +5462,8 @@ def replay_checker(
                   "exit_code": None, "detail": str(error)[:2000]}
     result["argv"] = argv[:-1]
     result["budget_seconds"] = max(0, timeout)
+    if stack_kb is not None:
+        result["stack_kb"] = stack_kb
     return result
 
 
@@ -5436,24 +5475,27 @@ def second_kernel(
     *, checkers: dict[str, Path], solution_export: Path, scratch: Path, lean_prefix: Path,
     environment: dict[str, str], tools: dict[Path, str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """con-ron's verdict, or con-leche's when con-ron cannot decide.
+    """con-ron's verdict, retrying once with more stack and time when it could not decide.
 
-    Returns the deciding attempt and every attempt made. A con-ron rejection
-    is final: con-leche never overrides a rejection, only a non-verdict.
+    Returns the deciding attempt and every attempt made. A rejection is
+    final. Only a non-verdict in CON_RON_RETRY_REASONS is retried, and no
+    other checker ever decides in con-ron's place.
     """
-    con_ron = replay_checker(
+    first = replay_checker(
         "con-ron", binary=checkers["con-ron"], solution_export=solution_export,
         scratch=scratch / "con-ron", lean_prefix=lean_prefix, environment=environment,
         tools=tools, timeout=con_ron_budget(),
     )
-    if con_ron["status"] in {"accepted", "rejected"}:
-        return con_ron, [con_ron]
-    con_leche = replay_checker(
-        "con-leche", binary=checkers["con-leche"], solution_export=solution_export,
-        scratch=scratch / "con-leche", lean_prefix=lean_prefix, environment=environment,
-        tools=tools, timeout=CON_LECHE_REPLAY_SECONDS,
+    first["attempt"] = 1
+    if first["status"] != "declined" or first["reason"] not in CON_RON_RETRY_REASONS:
+        return first, [first]
+    retry = replay_checker(
+        "con-ron", binary=checkers["con-ron"], solution_export=solution_export,
+        scratch=scratch / "con-ron-retry", lean_prefix=lean_prefix, environment=environment,
+        tools=tools, timeout=con_ron_retry_budget(), stack_kb=con_ron_retry_stack_kb(),
     )
-    return con_leche, [con_ron, con_leche]
+    retry["attempt"] = 2
+    return retry, [first, retry]
 
 
 def replay_nanoda(
@@ -5975,24 +6017,26 @@ def comparator_preflight(
             COMPARATOR_LEAN_KERNEL not in COMPARATOR_KERNEL_REJECTED_RE.findall(log)
         ):
             raise failure("an ill-typed proof was not refused by Lean's kernel", log)
-    # Each second-kernel checker, and the advisory NanoDa, must accept the
-    # positive control and reject the ill-typed negative control. A broken or
-    # incompatible executable must never silently decline, or fail on, every
-    # real submission.
-    checkers = checkers or {name: lean_prefix / "bin" / name for name in ("con-ron", "con-leche")}
+    # con-ron, with its default and its retry stack, and the advisory NanoDa
+    # must accept the positive control and reject the ill-typed negative
+    # control. A broken or incompatible executable must never silently
+    # decline, or fail on, every real submission.
+    checkers = checkers or {"con-ron": lean_prefix / "bin" / "con-ron"}
     for solution, expected in (("PalomarPreflightSolution", "accepted"),
                                ("PalomarPreflightIllTyped", "rejected")):
         exported = exports / f"{solution}.export"
         control_tools = {**tools, exported.resolve(): sha256(exported)}
-        for name in ("con-ron", "con-leche"):
+        for label, stack_kb in (("con-ron", None), ("con-ron-retry", con_ron_retry_stack_kb())):
             replay = replay_checker(
-                name, binary=checkers[name], solution_export=exported,
-                scratch=root / f"{name}-{solution}", lean_prefix=lean_prefix,
+                "con-ron", binary=checkers["con-ron"], solution_export=exported,
+                scratch=root / f"{label}-{solution}", lean_prefix=lean_prefix,
                 environment=environment, tools=control_tools,
-                timeout=min(timeout, CON_RON_REPLAY_SECONDS),
+                timeout=min(timeout, CON_RON_REPLAY_SECONDS), stack_kb=stack_kb,
             )
             if replay["status"] != expected:
-                raise failure(f"{name} control expected {expected}, got {replay['status']}", replay["detail"])
+                raise failure(
+                    f"{label} control expected {expected}, got {replay['status']}", replay["detail"]
+                )
         advisory = replay_nanoda(
             binary=nanoda_binary or lean_prefix / "bin" / "nanoda_bin", solution_export=exported,
             scratch=root / f"nanoda-{solution}", lean_prefix=lean_prefix,
@@ -6296,6 +6340,7 @@ def execute(args: argparse.Namespace) -> int:
                 raise VerificationError(f"missing verifier tool: {tool}")
         env = os.environ.copy()
         env.pop("LAKE_PKG_URL_MAP", None)
+        env.pop("LEAN_STACK_SIZE_KB", None)
         env.update(
             {
                 "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -6339,12 +6384,9 @@ def execute(args: argparse.Namespace) -> int:
         )
         bundled["con-ron"] = checkers["con-ron"]
         report["con_ron_checker"] = provenance["con-ron"]
-        report["con_leche_checker"] = {
-            **provenance["con-leche"], "executable_sha256": sha256(checkers["con-leche"]),
-        }
         leanexport = bundled["leanexport"]
         # Lean's kernel judges inside `lake comparator`. The second kernel
-        # (con-ron, or con-leche when con-ron cannot decide) and the advisory
+        # (con-ron, retried once when it cannot decide) and the advisory
         # NanoDa replay the same protected export afterwards.
         kernels = protected_kernels(bundled)
         primitives = primitive_targets(lean_prefix)
@@ -6862,11 +6904,12 @@ def execute(args: argparse.Namespace) -> int:
             environment=env, tools=tools,
         )
         report["kernel_attempts"] = attempts
-        if len(attempts) > 1:
-            first = attempts[0]
+        first = attempts[0]
+        if len(attempts) > 1 and decided["status"] in {"accepted", "rejected"}:
             warning = (
-                f"con-ron could not decide ({first['status']}: {first['reason']}); "
-                f"con-leche decided instead ({decided['status']})."
+                f"con-ron could not decide on its first attempt ({first['status']}: {first['reason']}); "
+                f"its retry with a {decided['stack_kb'] // 1024} MiB worker stack and a "
+                f"{decided['budget_seconds']} s limit {decided['status']} the proof."
             )
             report["warnings"].append(warning)
             print(f"::warning::{warning} Bounded checker evidence is in kernel_attempts.", flush=True)
@@ -6881,13 +6924,20 @@ def execute(args: argparse.Namespace) -> int:
                 retryable=False,
             ), "second-kernel")
         if decided["status"] != "accepted":
+            summary = (
+                f"con-ron could not decide the proof (first attempt: {first['reason']}; "
+                f"retry with a {decided['stack_kb'] // 1024} MiB worker stack and a "
+                f"{decided['budget_seconds']} s limit: {decided['reason']})"
+                if len(attempts) > 1 else
+                f"con-ron could not decide the proof ({first['status']}: {first['reason']}); "
+                "more stack or time would not change this, so it was not retried"
+            )
             return stop(VerificationError(
-                "neither con-ron nor con-leche could decide the proof "
-                f"(con-ron: {attempts[0]['reason']}; con-leche: {decided['reason']})",
+                summary,
                 code="palomar.second_kernel_inconclusive", owner="palomar", detail=decided["detail"],
                 next_action=(
                     "Do not change the repository. Palomar must examine the checker evidence; "
-                    "retrying on the same execution profile gives the same result."
+                    "a maintainer may retry by hand."
                 ),
                 retryable=False,
             ), "second-kernel")
