@@ -6,8 +6,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.35.0-rc3": {
@@ -15,8 +14,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.35.0-rc4": {
@@ -24,8 +22,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.35.0": {
@@ -33,8 +30,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.36.0-rc1": {
@@ -42,8 +38,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.36.0-rc2": {
@@ -51,8 +46,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.36.0": {
@@ -60,8 +54,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     },
     "leanprover/lean4:v4.37.0-rc1": {
@@ -69,8 +62,7 @@
       "release_commit": "97c12b4b3a30da846df0acb6ea9bedffa21428ea",
       "archive_sha256": "21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6",
       "binary_sha256": {
-        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de",
-        "con-leche": "4f427da707e247bb9fc63e67ec92fdde3dd73a172d3945af84bec56485324f06"
+        "con-ron": "ef7244959fe53aa85dfab5ce08ae0d53c3830f24258871620c8c10957287d5de"
       }
     }
   }

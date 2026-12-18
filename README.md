@@ -77,7 +77,8 @@ declarations is verified and reviewed as a whole. CI then:
    and has `lake comparator` judge the two exports, permitting at most the
    three standard axioms and running the Solution through Lean's kernel, then
    replays the exported Solution with con-ron as the mandatory second kernel
-   (con-leche decides when con-ron cannot) and with NanoDa as an advisory check;
+   (retried once with more stack and time when it cannot decide) and with
+   NanoDa as an advisory check;
 6. publishes a machine-readable report as a run artifact.
 
 Verification is dispatched by the submission server, not started from this
@@ -290,12 +291,13 @@ The runner then replays the exact protected Solution export in separate
 sandboxes:
 
 - **con-ron** is the mandatory second kernel. Its acceptance or rejection is
-  final.
-- **con-leche** from the same release decides instead when con-ron cannot:
-  when it runs out of time or memory, hits its own size, fuel or stack limits,
-  or declines an unsupported feature. con-leche has a machine-checked
-  consistency proof, and con-ron is proved to match it. If neither can
-  decide, verification stops (`palomar.second_kernel_inconclusive`).
+  final. When it cannot decide because it ran out of time or memory, or hit
+  its own size, fuel or stack limits, it runs once more with a much larger
+  worker stack and time limit. If it still cannot decide, or it declined an
+  unsupported feature, verification stops
+  (`palomar.second_kernel_inconclusive`). That outcome is Palomar's to
+  examine: it raises an operator alert, and a maintainer retries by hand. No
+  other checker decides in con-ron's place.
 - **NanoDa** then runs as an advisory check under its own caps: half an hour,
   and 60% of the worker's memory. Its acceptance is recorded. A recognised
   NanoDa size limit (such as its 31-bit index capacity), stack overflow, or
@@ -304,30 +306,33 @@ sandboxes:
   as a rejection.
 
 Any rejection blocks acceptance (`palomar.kernel_disagreement`, for Palomar to
-examine; retrying the same commit gives the same result). con-ron's cap is an
-hour, and never more than half of the remaining shared budget, so a slow
-con-ron always leaves con-leche at least as long; con-leche's cap is three
-hours, reserving a minute for report finalization. Positive and ill-typed
-negative controls for con-ron, con-leche and NanoDa must all pass before any
-submission is built. The report's `kernels` lists only the independent kernels
-that accepted the export; `kernel_attempts` records every attempt, and a
-workflow warning records a con-ron hand-over or an advisory NanoDa failure.
-Entries display the recorded successful kernels.
+examine; retrying the same commit gives the same result). con-ron's first
+attempt is capped at an hour, and never more than half of the remaining shared
+budget, so its retry always has at least as long. The retry may use half of
+the time then left, so it scales with the execution profile: on a 23-hour
+profile it can run for many hours. The retry gives each worker thread a 4 GiB
+stack through `LEAN_STACK_SIZE_KB` (a synthetic deep term that overflowed at
+1 GiB passed at 4 GiB), but never lets the workers' stacks together exceed
+half of the job's memory. Positive and ill-typed negative controls for
+con-ron, with its default and its retry stack, and for NanoDa must all pass
+before any submission is built. The report's `kernels` lists only the
+independent kernels that accepted the export; `kernel_attempts` records every
+attempt, including both con-ron attempts with their time limits and the
+retry's stack, and a workflow warning records a con-ron retry or an advisory
+NanoDa failure. Entries display the recorded successful kernels.
 
-Technical Maintainers can update con-ron and con-leche independently of the
-source compiler by reviewing and merging `checker-revisions.json` in this
-repository. Each exact source toolchain maps to one official Lean release, its
-release commit, archive SHA-256 and the SHA-256 of both executables, so the two
-checkers always come from the same release. No submission setting or
+Technical Maintainers can update con-ron independently of the source compiler
+by reviewing and merging `checker-revisions.json` in this repository. Each
+exact source toolchain maps to one official Lean release, its release commit,
+archive SHA-256 and the SHA-256 of the con-ron executable. No submission setting or
 environment variable can select an update. The runner authenticates every
 digest, stores the executables outside candidate-writable paths, and requires
 the controls before using them. Download, authentication or control failures
 stop verification. Every supported toolchain older than Lean 4.37.0-rc2 uses
-con-ron and con-leche from Lean 4.37.0-rc2, which read the older exports;
-newer toolchains use the checkers they bundle. Lean, Lake, the exporter and
-NanoDa stay pinned to the submitted source toolchain. `tool_digests` records
-the con-ron executable actually run; `con_ron_checker` and `con_leche_checker`
-record the release provenance (and con-leche's executable digest) in the
+con-ron from Lean 4.37.0-rc2, which reads the older exports; newer toolchains
+use the con-ron they bundle. Lean, Lake, the exporter and NanoDa stay pinned to
+the submitted source toolchain. `tool_digests` records the con-ron executable
+actually run, and `con_ron_checker` records its release provenance in the
 archived public mechanical report. Updating the manifest requires the normal
 repository review, CI and deployment process; it never rewrites an existing
 entry's evidence.

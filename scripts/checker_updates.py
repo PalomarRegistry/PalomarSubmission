@@ -1,9 +1,8 @@
-"""Materialize maintainer-pinned con-ron and con-leche updates independently of the compiler.
+"""Materialize maintainer-pinned con-ron updates independently of the compiler.
 
 Only the manifest shipped with this verifier can select an update. Submitted
 Lake files, environment variables and configuration cannot choose a checker.
-Both checkers of an update come from one official Lean release, so con-leche
-is always the reference implementation con-ron is proved to match.
+An update comes from one official Lean release.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-CHECKERS = ("con-ron", "con-leche")
+CHECKERS = ("con-ron",)
 
 
 def revision_manifest() -> dict[str, dict[str, Any]]:
@@ -98,8 +97,8 @@ def materialize_checkers(
 ) -> tuple[dict[str, Path], dict[str, dict[str, Any]]]:
     """Return each checker's executable and public provenance; never fall back on failure.
 
-    A toolchain the manifest names gets both checkers from the one pinned
-    release. Any other toolchain must bundle both itself.
+    A toolchain the manifest names gets con-ron from the pinned release.
+    Any other toolchain must bundle it itself.
     """
     archive = None
     try:
@@ -154,7 +153,7 @@ def materialize_checkers(
     except VerificationError:
         raise
     except (OSError, ValueError, TypeError, subprocess.SubprocessError, RuntimeError) as error:
-        # Never leave one authenticated checker beside a failed one.
+        # Never leave a checker behind from a failed update.
         for name in CHECKERS:
             (destination / name).unlink(missing_ok=True)
         code, retryable = "palomar.checker_policy_invalid", False
