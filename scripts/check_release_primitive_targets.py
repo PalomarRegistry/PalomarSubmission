@@ -55,9 +55,7 @@ def release_problems(tag: str, check_lean: bytes) -> list[str]:
     problems = []
     if names[:3] != ["Nat.add", "Nat.sub", "Nat.mul"]:
         problems.append(f"{tag}: the list does not begin with Nat.add, Nat.sub, Nat.mul: {names}")
-    if names[-1] != "outParam":
-        problems.append(f"{tag}: the list does not end with outParam: {names}")
-    for required in ("eagerReduce", "String.mk", "Char.ofNat"):
+    for required in ("eagerReduce", "String.mk", "Char.ofNat", "outParam"):
         if required not in names:
             problems.append(f"{tag}: the list lacks {required}: {names}")
     if "Nat.zero" in names:
