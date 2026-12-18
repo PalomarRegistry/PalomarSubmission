@@ -320,6 +320,9 @@ jobs:
           PALOMAR_TOMBSTONE_URL: ${{ inputs.tombstone_url }}
         run: python3 pipeline/scripts/confidential_source.py check-tombstone
 
+      # Registration restores this render rather than rebuilding it, which it
+      # can do only while the artifact exists. A public run keeps it for 400
+      # days, free in a public repository; a confidential caller keeps 30.
       - name: Upload bounded render result
         if: always() && (!inputs.source_url || steps.tombstone1.outcome == 'success')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -329,7 +332,7 @@ jobs:
             ${{ runner.temp }}/palomar-render/report.json
             ${{ runner.temp }}/palomar-render/result
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 30 }}
 
       - name: Require a successful render
         if: always()

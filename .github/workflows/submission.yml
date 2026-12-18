@@ -311,6 +311,10 @@ jobs:
           PALOMAR_TOMBSTONE_URL: ${{ inputs.tombstone_url }}
         run: python3 pipeline/scripts/confidential_source.py check-tombstone
 
+      # Registration reads this exact report back, possibly months after the
+      # review, and GitHub deletes it when retention ends. A public repository
+      # stores artifacts for free, so a public run keeps it for 400 days, the
+      # most GitHub allows. A confidential caller's private copy keeps 90.
       - name: Upload bounded mechanical report
         id: upload1
         continue-on-error: true
@@ -320,7 +324,7 @@ jobs:
           name: ${{ inputs.mode == 'preflight' && 'preflight-report' || inputs.mode == 'correction' && 'correction-report' || 'mechanical-report' }}-${{ inputs.request_id }}
           path: ${{ runner.temp }}/mechanical-report.json
           if-no-files-found: error
-          retention-days: 90
+          retention-days: ${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 90 }}
 
       - name: Wait before report upload retry 2
         if: always() && steps.upload1.outcome == 'failure'
@@ -342,7 +346,7 @@ jobs:
           name: ${{ inputs.mode == 'preflight' && 'preflight-report' || inputs.mode == 'correction' && 'correction-report' || 'mechanical-report' }}-${{ inputs.request_id }}
           path: ${{ runner.temp }}/mechanical-report.json
           if-no-files-found: error
-          retention-days: 90
+          retention-days: ${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 90 }}
           overwrite: true
 
       - name: Wait before report upload retry 3
@@ -367,7 +371,7 @@ jobs:
           name: ${{ inputs.mode == 'preflight' && 'preflight-report' || inputs.mode == 'correction' && 'correction-report' || 'mechanical-report' }}-${{ inputs.request_id }}
           path: ${{ runner.temp }}/mechanical-report.json
           if-no-files-found: error
-          retention-days: 90
+          retention-days: ${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 90 }}
           overwrite: true
 
       - name: Fail the run when verification did not pass

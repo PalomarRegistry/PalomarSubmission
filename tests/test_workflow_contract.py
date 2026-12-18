@@ -124,6 +124,23 @@ class NoSourceNamesInRunSurfacesTests(unittest.TestCase):
                     self.assertIn("inputs.request_id", step["with"]["name"])
                     self.assertNotRegex(step["with"]["name"], self.IDENTIFYING)
 
+    def test_public_runs_keep_their_artifacts_for_400_days(self):
+        # Registration reads the report and render back long after the run;
+        # an expired report cannot be regenerated once the run is 30 days old.
+        expected = {
+            "submission.yml": "${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 90 }}",
+            "render-challenge.yml": "${{ github.repository == 'PalomarRegistry/PalomarSubmission' && 400 || 30 }}",
+        }
+        for name in WORKFLOWS:
+            with self.subTest(name):
+                uploads = [
+                    step for step in steps(parsed(name))
+                    if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+                ]
+                self.assertTrue(uploads)
+                for step in uploads:
+                    self.assertEqual(step["with"]["retention-days"], expected[name])
+
     def test_render_writes_no_step_summary(self):
         from scripts import render_challenge
 
