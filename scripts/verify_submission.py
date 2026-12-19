@@ -614,6 +614,87 @@ def run(
     return completed
 
 
+# Failures of the network path to a Git host, never of the repository: a
+# stalled TLS handshake ("SSL connection timeout" after curl's 300 s connect
+# timeout), a dropped connection or DNS lookup, or a 408/429/5xx answer.
+TRANSIENT_GIT_NETWORK = re.compile(
+    r"SSL connection timeout|SSL_ERROR_SYSCALL|SSL_connect|gnutls_handshake|TLS connect error|"
+    r"Could not resolve host|Couldn't resolve host|Failed to connect|Connection timed out|"
+    r"Connection reset|Connection refused|Operation timed out|remote end hung up|early EOF|"
+    r"unexpected disconnect|RPC failed|transfer closed with outstanding read data|"
+    r"HTTP/2 stream \d+ was not closed cleanly|returned error: (?:408|429|5\d\d)",
+    re.IGNORECASE,
+)
+# Answers about the repository itself, which a retry cannot change. These win
+# over a network-looking line in the same output ("RPC failed; HTTP 404").
+PERMANENT_GIT_FETCH = re.compile(
+    r"not our ref|couldn't find remote ref|repository '[^']*' not found|Repository not found|"
+    r"Authentication failed|could not read Username|terminal prompts disabled|"
+    r"(?:returned error:|RPC failed; HTTP) 4(?!08|29)\d\d",
+    re.IGNORECASE,
+)
+GIT_FETCH_RETRY_DELAYS = (15, 60, 120)
+# Do not start another attempt that the shared deadline would cut short.
+GIT_FETCH_MINIMUM_ATTEMPT_SECONDS = 60
+_SLEEP = time.sleep
+
+
+def transient_git_failure(output: str) -> bool:
+    return bool(TRANSIENT_GIT_NETWORK.search(output)) and not PERMANENT_GIT_FETCH.search(output)
+
+
+def git_fetch(
+    command: list[str],
+    *,
+    remote: str,
+    env: dict[str, str] | None = None,
+    timeout: int = 600,
+) -> subprocess.CompletedProcess[str]:
+    """Run one networked Git command (fetch or ls-remote), retrying network failures.
+
+    A failure whose output is not a recognized network failure is raised at
+    once, unchanged, so a missing commit or repository still reads as the
+    submitter's. Retries wait 15, 60 and 120 s and never outlast the job's
+    execution deadline. When they run out the failure is the provider's.
+    """
+    failure: VerificationError | None = None
+    attempts = 0
+    for delay in (0, *GIT_FETCH_RETRY_DELAYS):
+        if attempts:
+            if (
+                _EXECUTION_DEADLINE is not None
+                and _EXECUTION_DEADLINE - _MONOTONIC() < delay + GIT_FETCH_MINIMUM_ATTEMPT_SECONDS
+            ):
+                break
+            print(
+                f"git network failure fetching {remote}; retrying in {delay} s",
+                file=sys.stderr,
+                flush=True,
+            )
+            _SLEEP(delay)
+        attempts += 1
+        try:
+            return run(command, env=env, timeout=timeout)
+        except VerificationError as error:
+            if not transient_git_failure(str(error)):
+                raise
+            failure = error
+    assert failure is not None
+    raise VerificationError(
+        f"Palomar could not fetch {remote} because of a network failure between its "
+        f"runner and the Git host ({attempts} attempt{'s' if attempts != 1 else ''})",
+        code="provider.github_fetch_failed",
+        owner="provider",
+        next_action=(
+            "Do not change the repository and do not make a new commit: this was a network "
+            "failure while Palomar fetched sources, not a problem with the submission. "
+            "Palomar operators are alerted to it. Retry the same commit later."
+        ),
+        retryable=True,
+        detail=str(failure)[-1_500:],
+    ) from failure
+
+
 def normalized_repository_path(value: str, field: str) -> pathlib.PurePosixPath:
     """Validate one user-supplied repository-relative POSIX path."""
     raw = value.strip()
@@ -928,7 +1009,7 @@ def clone_commit(url: str, commit: str, destination: Path) -> None:
     ]
     run(["git", "-c", "core.hooksPath=/dev/null", "init", "-q", str(destination)], env=git_env)
     run([*git, "remote", "add", "origin", url], env=git_env)
-    run(
+    git_fetch(
         [
             *git,
             "fetch",
@@ -937,6 +1018,7 @@ def clone_commit(url: str, commit: str, destination: Path) -> None:
             "origin",
             commit,
         ],
+        remote=url,
         env=git_env,
         timeout=600,
     )
@@ -1778,7 +1860,9 @@ def prepare(args: argparse.Namespace) -> int:
         workflow_output(ready="false", lean_toolchain="")
     except Exception as error:  # noqa: BLE001 -- all intake failures become a bounded report
         report["errors"].append(str(error))
-        report["status"] = "fail" if isinstance(error, VerificationError) else "error"
+        report["status"] = (
+            "fail" if isinstance(error, VerificationError) and error.owner == "submitter" else "error"
+        )
         report_diagnostic(report, error)
         write_json(output, report)
         workflow_output(ready="false", lean_toolchain="")
@@ -2147,7 +2231,7 @@ def verify_official_revision(
         str(package_dir),
     ]
     run([*git, "remote", "add", "palomar-official", f"https://github.com/{repository}"], env=git_env)
-    run(
+    git_fetch(
         [
             *git,
             "fetch",
@@ -2157,6 +2241,7 @@ def verify_official_revision(
             "palomar-official",
             f"+{official_ref}:{fetched_ref}",
         ],
+        remote=f"https://github.com/{repository}",
         env=git_env,
         timeout=EXECUTION_BUDGET_SECONDS,
     )
@@ -2172,6 +2257,7 @@ def verify_official_revision(
                 revision,
                 env=git_env,
                 remote="palomar-official",
+                remote_url=f"https://github.com/{repository}",
             )
             if any(VERSION_RE.fullmatch(tag) for tag in tags):
                 return
@@ -3827,7 +3913,12 @@ TAG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/-]*$")
 
 
 def revision_release_tags(
-    git: list[str], revision: str, *, env: dict[str, str], remote: str = "origin"
+    git: list[str],
+    revision: str,
+    *,
+    env: dict[str, str],
+    remote: str = "origin",
+    remote_url: str | None = None,
 ) -> list[str]:
     """The remote's tag names that point at exactly this revision.
 
@@ -3836,8 +3927,9 @@ def revision_release_tags(
     building them (ProofWidgets' widget bundle needs npm) can only be fetched
     when the tag naming its pinned revision exists in the local checkout.
     """
-    listing = run(
+    listing = git_fetch(
         [*git, "ls-remote", "--tags", remote],
+        remote=remote_url or remote,
         env=env,
         timeout=EXECUTION_BUDGET_SECONDS,
     ).stdout
@@ -3936,17 +4028,18 @@ def materialize_packages(
         ]
         run([*git, "init", "--quiet"], env=git_env)
         run([*git, "remote", "add", "origin", repository_url], env=git_env)
-        run(
+        git_fetch(
             [*git, "fetch", "--quiet", "--depth=1", "origin", revision],
+            remote=repository_url,
             env=git_env,
             timeout=EXECUTION_BUDGET_SECONDS,
         )
         # A depth-1 fetch of a bare commit brings no tags, so fetch the ones
         # naming this revision. They carry no history the pinned revision did
         # not already bring, and the revision itself stays the verified one.
-        tags = revision_release_tags(git, revision, env=git_env)
+        tags = revision_release_tags(git, revision, env=git_env, remote_url=repository_url)
         if tags:
-            run(
+            git_fetch(
                 [
                     *git,
                     "fetch",
@@ -3955,6 +4048,7 @@ def materialize_packages(
                     "origin",
                     *(f"+refs/tags/{tag}:refs/tags/{tag}" for tag in tags),
                 ],
+                remote=repository_url,
                 env=git_env,
                 timeout=EXECUTION_BUDGET_SECONDS,
             )

@@ -13,6 +13,8 @@ from pathlib import Path
 TRUSTED_REPOSITORIES = {"leanprover/comparator", "robsimmons/nanoda_lib", "leanprover/lean4export"}
 TRANSIENT = re.compile(
     r"Could not resolve host|Failed to connect|Connection reset|Connection timed out|"
+    r"Connection refused|SSL connection timeout|SSL_ERROR_SYSCALL|SSL_connect|gnutls_handshake|"
+    r"TLS connect error|RPC failed|unexpected disconnect|"
     r"remote end hung up|early EOF|HTTP [25][0-9][0-9]|returned error: (408|429|5[0-9][0-9])"
 )
 PERMANENT = re.compile(
@@ -26,7 +28,9 @@ def job_budget_seconds() -> int:
     return int(raw) if raw.isdigit() and int(raw) > 0 else 19800
 
 
-def fetch(repository: str, revision: str, destination: Path, *, budget: float = 300) -> None:
+# A stalled TLS handshake alone takes curl's 300 s connect timeout, so the
+# budget must leave room for at least one retry after one.
+def fetch(repository: str, revision: str, destination: Path, *, budget: float = 900) -> None:
     if repository not in TRUSTED_REPOSITORIES or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("trusted tool fetch requires an approved repository and immutable commit")
     if destination.exists():
