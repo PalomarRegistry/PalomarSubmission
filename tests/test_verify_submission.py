@@ -5997,5 +5997,206 @@ class SolutionBuildDiagnosticsTests(unittest.TestCase):
         self.assertEqual(report, {"build_log_tail": log.strip()[-20_000:]})
 
 
+FAKE_GIT = """#!{python}
+import os, subprocess, sys
+arguments = sys.argv[1:]
+if "fetch" in arguments:
+    counter = os.environ["FAKE_GIT_COUNTER"]
+    with open(counter, "a") as handle:
+        handle.write("fetch\\n")
+    with open(counter) as handle:
+        seen = len(handle.read().splitlines())
+    failures = os.environ["FAKE_GIT_FAILURES"]
+    if failures == "always" or seen <= int(failures):
+        sys.stderr.write(
+            "fatal: unable to access 'https://github.com/example/project/': "
+            "SSL connection timeout\\n"
+        )
+        sys.exit(128)
+    # The fixture remote is a local path, which the verifier forbids for real fetches.
+    arguments = ["protocol.file.allow=always" if item == "protocol.file.allow=never" else item
+                 for item in arguments]
+sys.exit(subprocess.run([os.environ["FAKE_GIT_REAL"], *arguments]).returncode)
+"""
+
+
+class GitFetchRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        root = Path(self.temporary.name)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        self.remote = root / "remote"
+        identity = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Palomar Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Palomar Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        subprocess.run([real_git, "init", "-q", str(self.remote)], check=True)
+        (self.remote / "README").write_text("fixture\n")
+        subprocess.run([real_git, "-C", str(self.remote), "add", "README"], check=True)
+        subprocess.run(
+            [real_git, "-C", str(self.remote), "commit", "-q", "-m", "fixture"],
+            check=True,
+            env=identity,
+        )
+        self.commit = subprocess.run(
+            [real_git, "-C", str(self.remote), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "git"
+        fake.write_text(FAKE_GIT.format(python=sys.executable))
+        fake.chmod(0o755)
+        self.counter = root / "fetches"
+        self.counter.write_text("")
+        self.root = root
+        self.environment = {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_GIT_REAL": real_git,
+            "FAKE_GIT_COUNTER": str(self.counter),
+        }
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def clone(self, failures: str, commit: str | None = None, destination: str = "checkout"):
+        with (
+            mock.patch.dict(os.environ, {**self.environment, "FAKE_GIT_FAILURES": failures}),
+            mock.patch.object(verifier, "_SLEEP") as sleep,
+            mock.patch.object(verifier, "_EXECUTION_DEADLINE", None),
+        ):
+            try:
+                verifier.clone_commit(
+                    str(self.remote), commit or self.commit, self.root / destination
+                )
+            finally:
+                self.sleeps = [call.args[0] for call in sleep.call_args_list]
+                self.fetches = len(self.counter.read_text().splitlines())
+
+    def test_fetch_succeeds_after_one_ssl_connection_timeout(self):
+        self.clone("1")
+        self.assertEqual(self.fetches, 2)
+        self.assertEqual(self.sleeps, [15])
+        self.assertTrue((self.root / "checkout" / "README").is_file())
+
+    def test_persistent_network_failure_is_the_providers(self):
+        with self.assertRaises(VerificationError) as raised:
+            self.clone("always")
+        error = raised.exception
+        self.assertEqual(self.fetches, 4)
+        self.assertEqual(self.sleeps, [15, 60, 120])
+        self.assertEqual(error.code, "provider.github_fetch_failed")
+        self.assertEqual(error.owner, "provider")
+        self.assertTrue(error.retryable)
+        self.assertIn("Do not change the repository", error.next_action)
+        self.assertIn("SSL connection timeout", error.detail)
+        report = {"status": "running", "stage": "intake"}
+        verifier.report_diagnostic(report, error)
+        self.assertEqual(report["diagnostics"][0]["owner"], "provider")
+        self.assertEqual(report["diagnostics"][0]["code"], "provider.github_fetch_failed")
+
+    def test_missing_commit_is_still_the_submitters_without_retry(self):
+        with self.assertRaises(VerificationError) as raised:
+            self.clone("0", commit="0" * 40)
+        error = raised.exception
+        self.assertEqual(self.fetches, 1)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(error.code, "submission.invalid")
+        self.assertEqual(error.owner, "submitter")
+        self.assertFalse(error.retryable)
+
+    def test_retries_stop_at_the_execution_deadline(self):
+        with (
+            mock.patch.dict(os.environ, {**self.environment, "FAKE_GIT_FAILURES": "always"}),
+            mock.patch.object(verifier, "_SLEEP") as sleep,
+            mock.patch.object(verifier, "_EXECUTION_DEADLINE", 1_000.0),
+            mock.patch.object(verifier, "_MONOTONIC", return_value=950.0),
+        ):
+            with self.assertRaises(VerificationError) as raised:
+                verifier.clone_commit(str(self.remote), self.commit, self.root / "checkout")
+        sleep.assert_not_called()
+        self.assertEqual(len(self.counter.read_text().splitlines()), 1)
+        self.assertEqual(raised.exception.code, "provider.github_fetch_failed")
+        self.assertIn("(1 attempt)", str(raised.exception))
+
+    def release_lookup(self, *outcomes):
+        def fake_run(command, **_kwargs):
+            outcome = outcomes[min(len(calls), len(outcomes) - 1)]
+            calls.append(command)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return subprocess.CompletedProcess(command, 0, outcome, "")
+
+        calls: list[list[str]] = []
+        with (
+            mock.patch.object(verifier, "run", side_effect=fake_run),
+            mock.patch.object(verifier, "_SLEEP") as sleep,
+            mock.patch.object(verifier, "_EXECUTION_DEADLINE", None),
+        ):
+            try:
+                return verifier.resolve_release_commit("leanprover/lean4", "v4.35.0")
+            finally:
+                self.sleeps = [call.args[0] for call in sleep.call_args_list]
+                self.calls = calls
+
+    def test_toolchain_lookup_retries_a_stalled_ls_remote(self):
+        commit = "c" * 40
+        stalled = subprocess.TimeoutExpired(["git", "ls-remote"], 120)
+        self.assertEqual(
+            self.release_lookup(stalled, f"{commit}\trefs/tags/v4.35.0^{{}}\n"), commit
+        )
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.sleeps, [15])
+
+    def test_toolchain_lookup_that_keeps_stalling_is_the_providers(self):
+        with self.assertRaises(VerificationError) as raised:
+            self.release_lookup(subprocess.TimeoutExpired(["git", "ls-remote"], 120))
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(raised.exception.code, "provider.github_fetch_failed")
+        self.assertEqual(raised.exception.owner, "provider")
+        self.assertTrue(raised.exception.retryable)
+
+    def test_toolchain_lookup_other_failures_stay_release_lookup_failures(self):
+        with self.assertRaises(VerificationError) as raised:
+            self.release_lookup(VerificationError("git ls-remote https://github.com/x failed (2): "))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(raised.exception.code, "provider.release_lookup_failed")
+
+    def test_large_fetch_timeouts_are_not_retried(self):
+        with (
+            mock.patch.object(
+                verifier, "run", side_effect=subprocess.TimeoutExpired(["git", "fetch"], 600)
+            ) as run,
+            mock.patch.object(verifier, "_SLEEP"),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verifier.git_fetch(["git", "fetch"], remote="https://github.com/a/b")
+        self.assertEqual(run.call_count, 1)
+
+    def test_repository_answers_are_not_network_failures(self):
+        for output in (
+            "fatal: remote error: upload-pack: not our ref " + "0" * 40,
+            "remote: Repository not found.\nfatal: repository 'https://github.com/a/b/' not found",
+            "error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        ):
+            self.assertFalse(verifier.transient_git_failure(output), output)
+        for output in (
+            "fatal: unable to access 'https://github.com/a/b/': SSL connection timeout",
+            "fatal: unable to access 'https://github.com/a/b/': gnutls_handshake() failed",
+            "fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com",
+            "fatal: unable to access 'https://github.com/a/b/': Failed to connect to github.com",
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: early EOF",
+            "fatal: unable to access 'https://github.com/a/b/': The requested URL returned error: 502",
+        ):
+            self.assertTrue(verifier.transient_git_failure(output), output)
+
+
 if __name__ == "__main__":
     unittest.main()
