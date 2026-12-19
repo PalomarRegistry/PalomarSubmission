@@ -80,14 +80,15 @@ NanoDa kernel checks, and everything else that decides acceptance.
 
 ## The worst-file constant
 
-`WORST_FILE_RSS_BYTES` is 4 GiB. It comes from a measurement on 2026-12-19 with
+`WORST_FILE_RSS_BYTES` is 9 GiB. It comes from a measurement on 2026-12-19 with
 Lean v4.36.0 of the generated project behind one of the Solution builds that
 ran out of memory on the 16 CPU / 32 GiB profile (1,236 modules, a Mathlib
 dependency, built from the Mathlib cache). The largest peak RSS of any single
-module was 3.0 GiB and the median was 1.9 GiB. Peak RSS includes the shared,
+module was 8.2 GiB (`LonelyRunner/LRC7/P13.lean`; the next largest was 4.0 GiB)
+and the median was 1.8 GiB. Peak RSS includes the shared,
 memory-mapped Mathlib `.olean` pages, which the cgroup charges once rather than
 per compiler, so it overstates what one more compiler adds. The constant rounds
-the worst file up by a further GiB.
+the worst file up to a whole GiB.
 
 With that constant, a new compiler waits once memory use passes these shares of
 capacity:
@@ -95,8 +96,8 @@ capacity:
 | Profile | Capacity (95% of memory) | Waits above |
 | --- | --- | --- |
 | 8 CPU / 16 GiB | about 15 GiB | 60% (the floor) |
-| 16 CPU / 32 GiB | about 30 GiB | 72% |
-| 32 CPU / 64 GiB | about 60 GiB | 85% |
+| 16 CPU / 32 GiB | about 30 GiB | 60% (the floor) |
+| 32 CPU / 64 GiB | about 60 GiB | 68 to 69% |
 
 The constant is fixed in the wrapper. The wait never holds a compiler back
 while memory is free, so a project with larger modules is no worse off than

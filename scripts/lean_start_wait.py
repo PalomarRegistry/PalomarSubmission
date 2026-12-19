@@ -42,10 +42,10 @@ MEMINFO = "/proc/meminfo"
 # Twice this is kept free before another Lean may start. Measured on
 # 2026-12-19 with Lean v4.36.0: the largest peak RSS of any module in a
 # 1,236-module generated project whose Solution build ran out of memory on the
-# 16 CPU / 32 GiB profile was 3.0 GiB (median 1.9 GiB), rounded up by a GiB.
+# 16 CPU / 32 GiB profile was 8.2 GiB (median 1.8 GiB), rounded up to 9 GiB.
 # Peak RSS counts the shared, mmapped Mathlib .olean pages too, so this
 # overstates what one more compiler adds. See docs/lean-start-wait.md.
-WORST_FILE_RSS_BYTES = 4 * 1024**3
+WORST_FILE_RSS_BYTES = 9 * 1024**3
 # Below this share of capacity a Lean never waits, however small the runner.
 MEMORY_FLOOR_PERCENT = 60
 # Also wait while fewer bytes than this remain below the phase's memory.high.
