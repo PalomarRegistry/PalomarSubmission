@@ -5,7 +5,7 @@ of memory. Lake starts as many compilers as the runner has CPUs, and when many
 large modules run together their combined memory passes the phase's 98% ceiling,
 so the cgroup supervisor kills the build. The Solution build therefore starts
 each Lean compiler behind a short wait, ported from TauCeti's Lean wrapper
-(TauCetiWorker `scripts/tauceti-lean`), that holds a new compiler back while
+(the `tauceti-lean` script in TauCetiWorker), that holds a new compiler back while
 memory is nearly full.
 
 ## What it does
