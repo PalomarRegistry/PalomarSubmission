@@ -6125,6 +6125,60 @@ class GitFetchRetryTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "provider.github_fetch_failed")
         self.assertIn("(1 attempt)", str(raised.exception))
 
+    def release_lookup(self, *outcomes):
+        def fake_run(command, **_kwargs):
+            outcome = outcomes[min(len(calls), len(outcomes) - 1)]
+            calls.append(command)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return subprocess.CompletedProcess(command, 0, outcome, "")
+
+        calls: list[list[str]] = []
+        with (
+            mock.patch.object(verifier, "run", side_effect=fake_run),
+            mock.patch.object(verifier, "_SLEEP") as sleep,
+            mock.patch.object(verifier, "_EXECUTION_DEADLINE", None),
+        ):
+            try:
+                return verifier.resolve_release_commit("leanprover/lean4", "v4.35.0")
+            finally:
+                self.sleeps = [call.args[0] for call in sleep.call_args_list]
+                self.calls = calls
+
+    def test_toolchain_lookup_retries_a_stalled_ls_remote(self):
+        commit = "c" * 40
+        stalled = subprocess.TimeoutExpired(["git", "ls-remote"], 120)
+        self.assertEqual(
+            self.release_lookup(stalled, f"{commit}\trefs/tags/v4.35.0^{{}}\n"), commit
+        )
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.sleeps, [15])
+
+    def test_toolchain_lookup_that_keeps_stalling_is_the_providers(self):
+        with self.assertRaises(VerificationError) as raised:
+            self.release_lookup(subprocess.TimeoutExpired(["git", "ls-remote"], 120))
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(raised.exception.code, "provider.github_fetch_failed")
+        self.assertEqual(raised.exception.owner, "provider")
+        self.assertTrue(raised.exception.retryable)
+
+    def test_toolchain_lookup_other_failures_stay_release_lookup_failures(self):
+        with self.assertRaises(VerificationError) as raised:
+            self.release_lookup(VerificationError("git ls-remote https://github.com/x failed (2): "))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(raised.exception.code, "provider.release_lookup_failed")
+
+    def test_large_fetch_timeouts_are_not_retried(self):
+        with (
+            mock.patch.object(
+                verifier, "run", side_effect=subprocess.TimeoutExpired(["git", "fetch"], 600)
+            ) as run,
+            mock.patch.object(verifier, "_SLEEP"),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verifier.git_fetch(["git", "fetch"], remote="https://github.com/a/b")
+        self.assertEqual(run.call_count, 1)
+
     def test_repository_answers_are_not_network_failures(self):
         for output in (
             "fatal: remote error: upload-pack: not our ref " + "0" * 40,

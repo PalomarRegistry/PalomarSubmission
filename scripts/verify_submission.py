@@ -252,22 +252,26 @@ def resolve_release_commit(repository: str, tag: str) -> str:
     mechanical report, so a record always says exactly which revision of
     Palomar's own tooling checked it, whatever the tag says afterwards.
     """
-    proc = subprocess.run(
-        ["git", "ls-remote", f"https://github.com/{repository}", f"refs/tags/{tag}^{{}}",
-         f"refs/tags/{tag}"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if proc.returncode != 0:
+    try:
+        # A two-ref listing that takes two minutes is a stalled connection.
+        proc = git_fetch(
+            ["git", "ls-remote", f"https://github.com/{repository}", f"refs/tags/{tag}^{{}}",
+             f"refs/tags/{tag}"],
+            remote=f"https://github.com/{repository}",
+            timeout=120,
+            retry_timeouts=True,
+        )
+    except VerificationError as error:
+        if error.code == "provider.github_fetch_failed":
+            raise
         raise VerificationError(
             f"could not read {repository} releases",
             code="provider.release_lookup_failed",
             owner="provider",
             next_action="Do not change the repository. Retry the same commit later.",
             retryable=True,
-        )
+            detail=str(error)[-1_500:],
+        ) from error
     commits = {}
     for line in proc.stdout.splitlines():
         parts = line.split()
@@ -649,15 +653,21 @@ def git_fetch(
     remote: str,
     env: dict[str, str] | None = None,
     timeout: int = 600,
+    retry_timeouts: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run one networked Git command (fetch or ls-remote), retrying network failures.
+
+    With ``retry_timeouts``, for commands whose output is small enough that
+    the per-attempt ``timeout`` can only mean a stalled connection, hitting
+    that timeout counts as a network failure too. Running out of the shared
+    execution deadline never does.
 
     A failure whose output is not a recognized network failure is raised at
     once, unchanged, so a missing commit or repository still reads as the
     submitter's. Retries wait 15, 60 and 120 s and never outlast the job's
     execution deadline. When they run out the failure is the provider's.
     """
-    failure: VerificationError | None = None
+    failure: BaseException | None = None
     attempts = 0
     for delay in (0, *GIT_FETCH_RETRY_DELAYS):
         if attempts:
@@ -679,6 +689,12 @@ def git_fetch(
             if not transient_git_failure(str(error)):
                 raise
             failure = error
+        except subprocess.TimeoutExpired as error:
+            if not retry_timeouts or (
+                _EXECUTION_DEADLINE is not None and _EXECUTION_DEADLINE - _MONOTONIC() < 1
+            ):
+                raise
+            failure = error
     assert failure is not None
     raise VerificationError(
         f"Palomar could not fetch {remote} because of a network failure between its "
@@ -691,7 +707,10 @@ def git_fetch(
             "Palomar operators are alerted to it. Retry the same commit later."
         ),
         retryable=True,
-        detail=str(failure)[-1_500:],
+        detail=(
+            str(failure)[-1_500:] if isinstance(failure, VerificationError)
+            else f"{' '.join(command[:3])} timed out after {timeout} s"
+        ),
     ) from failure
 
 
