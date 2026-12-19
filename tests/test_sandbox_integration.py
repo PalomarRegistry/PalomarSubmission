@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts import lean_start_wait
 from scripts.checker_updates import bundled_checkers, materialize_checkers
 from scripts.render_challenge import CORE_NOTATION_AUDIT_SOURCE
 from scripts.render_challenge import executable_paths as renderer_executable_paths
@@ -17,6 +18,7 @@ from scripts.verify_submission import (
     compile_canonical_challenge,
     isolated_python,
     judge_exports,
+    prepare_lean_start_wait,
     primitive_targets,
     protected_kernels,
     protected_lean_path,
@@ -41,6 +43,89 @@ def _python_startup_canary(home: Path) -> Path:
 
 
 class SandboxIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(
+        os.environ.get("PALOMAR_BWRAP") and os.environ.get("PALOMAR_TEST_LEAN"),
+        "set PALOMAR_BWRAP and PALOMAR_TEST_LEAN for the solution build's start-time wait",
+    )
+    def test_lean_start_wait_builds_the_same_artifacts(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            work = Path(directory).resolve()
+            lean = Path(os.environ["PALOMAR_TEST_LEAN"]).resolve(strict=True)
+            lean_prefix = Path(
+                subprocess.run(
+                    [str(lean), "--print-prefix"], check=True, capture_output=True, text=True,
+                ).stdout.strip()
+            ).resolve(strict=True)
+            lake = toolchain_tools(lean_prefix)["lake"]
+            python = Path(sys.executable).resolve(strict=True)
+            executable_paths = [lean_prefix, python.parent.parent, python, lean, lake]
+            for raw in ("/usr", "/bin", "/lib", "/lib64", "/nix/store"):
+                path = Path(raw)
+                if path.exists():
+                    executable_paths.append(path.resolve())
+            project = work / "project"
+            (project / "Demo").mkdir(parents=True)
+            (project / "lakefile.toml").write_text(
+                'name = "demo"\ndefaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n'
+            )
+            (project / "lake-manifest.json").write_text(json.dumps({
+                "version": "1.1.0", "packagesDir": ".lake/packages", "packages": [],
+                "name": "demo", "lakeDir": ".lake",
+            }))
+            (project / "Demo.lean").write_text("import Demo.A\ntheorem b : 2 + 2 = 4 := Demo.a\n")
+            (project / "Demo" / "A.lean").write_text(
+                "namespace Demo\ntheorem a : 2 + 2 = 4 := by decide\n#eval 6 * 7\nend Demo\n"
+            )
+
+            def build(start_wait):
+                build_directory, config = remove_untrusted_lake_state(project)
+                (config / "home").mkdir()
+                (config / "tmp").mkdir()
+                environment = os.environ.copy()
+                environment.update({
+                    "PATH": f"{lean_prefix / 'bin'}:{os.environ['PATH']}",
+                    "HOME": str(config / "home"),
+                    "TMPDIR": str(config / "tmp"),
+                    "LEAN_ABORT_ON_PANIC": "1",
+                })
+                policy = dict(
+                    cwd=project,
+                    environment=environment,
+                    writable_directories=[build_directory, config],
+                    readable_paths=sorted({project.resolve(), *system_readable_paths()}),
+                    executable_paths=sorted(set(executable_paths)),
+                    tools=tool_snapshot([lean, lake]),
+                    check=False,
+                    lean_start_wait=start_wait,
+                )
+                proc = sandboxed_run([str(lake), "build"], **policy)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                prefix = sandboxed_run([str(lean), "--print-prefix"], **policy)
+                artifacts = {
+                    path.relative_to(build_directory).as_posix(): path.read_bytes()
+                    for path in sorted(build_directory.rglob("*"))
+                    if path.is_file()
+                }
+                self.assertTrue(any(name.endswith("Demo/A.olean") for name in artifacts))
+                return proc, prefix.stdout.strip(), artifacts
+
+            official, official_prefix, official_artifacts = build(None)
+            start_wait = prepare_lean_start_wait(
+                work / "lean-start-wait", lean_prefix=lean_prefix, lean=lean, python=python,
+                memory_high_bytes=10**15,
+            )
+            waited, waited_prefix, waited_artifacts = build(start_wait)
+            # The same compiler output, byte for byte, and the same messages
+            # (Lake's log also carries job timings, which differ run to run).
+            self.assertEqual(waited_artifacts, official_artifacts)
+            for proc in (official, waited):
+                self.assertIn("42", proc.stdout + proc.stderr)
+            # The wrapper really ran: it started the official compiler from the
+            # toolchain bound beside it, which reports that location.
+            self.assertEqual(official_prefix, str(lean_prefix))
+            self.assertEqual(waited_prefix, lean_start_wait.TOOLCHAIN)
+            self.assertEqual(start_wait.log.read_text(), "")
+
     @unittest.skipUnless(
         os.environ.get("PALOMAR_TEST_LEAN"),
         "set PALOMAR_TEST_LEAN to compile the core-notation audit probe",
