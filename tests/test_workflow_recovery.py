@@ -118,7 +118,11 @@ class WorkflowRecoveryTests(unittest.TestCase):
         from subprocess import CompletedProcess
 
         from scripts import trusted_git_fetch
-        for detail, expected in (("Connection reset", 5), ("not our ref", 3)):
+        for detail, expected in (
+            ("Connection reset", 5),
+            ("fatal: unable to access 'https://github.com/x/': SSL connection timeout", 5),
+            ("not our ref", 3),
+        ):
             with tempfile.TemporaryDirectory() as raw, patch.object(
                 trusted_git_fetch.subprocess, "run",
                 return_value=CompletedProcess([], 128, "", detail),
