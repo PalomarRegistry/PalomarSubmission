@@ -3434,6 +3434,7 @@ def lean_start_wait_summary(log: Path) -> str | None:
     except OSError:
         return None
     outcomes = {"ready": 0, "capped": 0, "unreadable": 0}
+    reserved = 0
     total = longest = 0.0
     for line in data.splitlines():
         try:
@@ -3446,6 +3447,9 @@ def lean_start_wait_summary(log: Path) -> str | None:
         outcomes[outcome] += 1
         total += seconds
         longest = max(longest, seconds)
+        checks = entry.get("reservation_checks")
+        if outcome != "unreadable" and type(checks) is int and checks > 0:
+            reserved += 1
     waited = outcomes["ready"] + outcomes["capped"]
     if not waited and not outcomes["unreadable"]:
         return None
@@ -3453,6 +3457,11 @@ def lean_start_wait_summary(log: Path) -> str | None:
         f"{waited} Lean start{'s' if waited != 1 else ''} waited for memory, "
         f"{total:.1f} s in total (longest {longest:.1f} s)"
     ]
+    if reserved:
+        parts.append(
+            f"{reserved} of them waited on the {lean_start_wait.RESERVATION_BYTES // 1024**3} GiB "
+            "reservation for each compiler already running"
+        )
     if outcomes["capped"]:
         parts.append(
             f"{outcomes['capped']} reached the {lean_start_wait.MAX_WAIT_SECONDS} s limit "

@@ -11,13 +11,15 @@ memory is nearly full.
 ## What it does
 
 [`scripts/lean_start_wait.py`](../scripts/lean_start_wait.py) runs in place of
-the toolchain's `bin/lean`. Before a compile it reads `/proc/meminfo` and waits,
-in random 1 to 5 second sleeps, while either:
+the toolchain's `bin/lean`. Before a compile it reads `/proc/meminfo`, counts
+the compilers already running, and waits, in random 1 to 5 second sleeps, while
+any of these holds:
 
 - memory use (`MemTotal - MemAvailable`) is above
   `max(60, floor(100 - 200 * WORST_FILE_RSS_BYTES / capacity) - 1)` percent of
   capacity, which keeps strictly more than twice the worst measured file free;
-  or
+- memory use plus 2 GiB for each compiler already running is above that same
+  threshold; or
 - fewer than 2 GiB remain below the phase's `memory.high`.
 
 Capacity is the smaller of `MemTotal` and the phase's `memory.high` (95% of the
@@ -35,10 +37,28 @@ The wait only ever delays a start:
 Lake's scheduling is unchanged. A waiting wrapper holds the Lake job that
 started it, exactly as the compiler would.
 
-It is a start-time check with independent random retries. Compilers already
-running are never paused, and several starts may pass the check together, so it
-makes running out of memory less likely without reserving memory or ruling it
-out.
+The per-compile reservation is there for Lake's opening wave. Lake starts as
+many compilers as there are CPUs at once, and a compiler that has just started
+uses almost no memory yet, so memory use alone admits the whole wave, whose
+growth then passes the ceiling together. Setting aside 2 GiB for each compiler
+already running (the median module measured below peaked at 1.8 GiB) admits
+the wave only as far as memory allows. The sandbox has its own process
+namespace, so `/proc` lists only this build. A running compiler's executable is
+`lean`, while a start that is still waiting is the Python interpreter, so only
+compilers are counted; where a process's executable link cannot be read, its
+first argument, the `bin/lean` path Lake ran, identifies a compiler. If `/proc`
+cannot be read, the count is zero.
+
+Each check holds an exclusive lock on the wait log. A start that is admitted
+keeps the lock until it becomes the compiler: the descriptor is close-on-exec,
+so the kernel releases it during `exec`, after the process's executable link
+names `lean` and before the compiler runs. Simultaneous starts are therefore admitted one at a
+time, each counting the ones before it, and the compiler inherits no extra
+descriptor. A start that must wait releases the lock while it sleeps.
+
+Compilers already running are never paused, and a compiler may still grow past
+its reservation, so the wait makes running out of memory less likely without
+ruling it out.
 
 ## What stays the same
 
@@ -114,8 +134,9 @@ for example:
 Lean start-time memory wait: 37 Lean starts waited for memory, 812.4 s in total (longest 95.1 s).
 ```
 
-It adds how many starts reached the 600 second limit, and how many could not
-read memory use, when there are any. Nothing is printed when no start waited.
+It adds how many of those starts waited on the per-compile reservation, how many
+reached the 600 second limit, and how many could not read memory use, when
+there are any. Nothing is printed when no start waited.
 The build can write to the log, so the verifier reads at most 4 MiB of it,
 skips malformed lines and uses it for this line only. It is not part of the
 report and does not affect the outcome.

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import re
@@ -160,6 +161,108 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(self.wait(max_wait=3)["outcome"], "capped")
 
 
+class RunningCompilerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = Path(directory.name)
+        self.meminfo = self.proc / "meminfo.txt"
+        self.time = FakeClock()
+
+    def process(self, pid, argv):
+        (self.proc / str(pid)).mkdir()
+        (self.proc / str(pid) / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+
+    def test_counts_only_compilers_lake_started(self):
+        compiler = "/toolchain/bin/lean"
+        self.process(10, [compiler, "A.lean", "-o", "A.olean"])
+        self.process(11, [compiler, "--githash"])
+        # A start still waiting: its argv[0] is the interpreter.
+        self.process(12, ["/python", "-IS", compiler, "B.lean"])
+        self.process(13, [compiler + "x", "C.lean"])
+        self.process(14, ["/toolchain/bin/lake", "build"])
+        self.process(os.getpid(), [compiler, "D.lean"])
+        (self.proc / "15").mkdir()
+        (self.proc / "self").mkdir()
+        self.assertEqual(start_wait.running_compilers(compiler, str(self.proc), "/real/lean"), 2)
+        # The executable decides where it can be read, whatever argv[0] says.
+        (self.proc / "16").mkdir()
+        (self.proc / "16" / "exe").symlink_to("/real/lean")
+        (self.proc / "16" / "cmdline").write_bytes(b"")
+        (self.proc / "12" / "exe").symlink_to("/python")
+        self.assertEqual(start_wait.running_compilers(compiler, str(self.proc), "/real/lean"), 3)
+
+    def test_unreadable_proc_counts_nothing(self):
+        self.assertEqual(start_wait.count_running("/toolchain/bin/lean", str(self.proc / "none")), 0)
+        self.assertEqual(start_wait.count_running(None, str(self.proc)), 0)
+
+    def test_reservation_reason(self):
+        limit = start_wait.memory_limit_percent(30 * GiB) * 30 * GiB / 100
+        used = int(limit) - 3 * GiB
+        total = 32 * GiB
+        self.assertIsNone(start_wait.must_wait(total, total - used, 30 * GiB, 1))
+        self.assertEqual(start_wait.must_wait(total, total - used, 30 * GiB, 2), "reservation")
+        self.assertEqual(start_wait.must_wait(total, total - int(limit) - GiB, 30 * GiB, 0), "memory")
+
+    def test_running_compilers_hold_a_start_back_until_they_finish(self):
+        compiler = "/toolchain/bin/lean"
+        config = self.proc / "config.json"
+        config.write_text(json.dumps({"memory_high_bytes": 30 * GiB}))
+        self.meminfo.write_text(meminfo(32, 22))
+        for pid in range(20, 28):
+            self.process(pid, [compiler, f"M{pid}.lean"])
+
+        def sleep(seconds):
+            self.time.sleep(seconds)
+            if len(self.time.sleeps) == 2:
+                for pid in range(20, 27):
+                    (self.proc / str(pid) / "cmdline").write_bytes(b"")
+
+        entry = start_wait.wait_for_memory(
+            compiler=compiler, meminfo=str(self.meminfo), config=str(config), proc=str(self.proc),
+            lean="/real/lean", sleep=sleep, clock=self.time.clock,
+        )
+        self.assertEqual(entry["outcome"], "ready")
+        self.assertEqual(entry["reservation_checks"], 2)
+        self.assertEqual(entry["running"], 8)
+
+    def test_a_check_holds_the_lock_and_releases_it_while_sleeping(self):
+        log = self.proc / "waits.jsonl"
+        log.touch()
+        config = self.proc / "config.json"
+        config.write_text("{}")
+        lock = start_wait.open_log(str(log))
+        other = os.open(log, os.O_WRONLY)
+        self.addCleanup(os.close, lock)
+        self.addCleanup(os.close, other)
+
+        def held():
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(other, fcntl.LOCK_UN)
+            return False
+
+        states = []
+
+        def sleep(seconds):
+            states.append(held())
+            self.time.sleep(seconds)
+            self.meminfo.write_text(meminfo(32, 28))
+
+        self.meminfo.write_text(meminfo(32, 1))
+        entry = start_wait.wait_for_memory(
+            lock=lock, meminfo=str(self.meminfo), config=str(config), sleep=sleep,
+            clock=self.time.clock,
+        )
+        self.assertEqual(entry["outcome"], "ready")
+        self.assertEqual(states, [False])
+        # Admitted: still held, until exec closes the close-on-exec descriptor.
+        self.assertTrue(held())
+        self.assertTrue(fcntl.fcntl(lock, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
+
+
 class MainTests(unittest.TestCase):
     def test_probes_never_wait(self):
         for probe in start_wait.PROBES:
@@ -175,9 +278,18 @@ class MainTests(unittest.TestCase):
             log = Path(raw) / "waits.jsonl"
             log.touch()
             entry = {"outcome": "ready", "seconds": 4.5, "checks": 2}
-            start_wait.main(argv, lean="/real/lean", log=str(log), wait=lambda: entry)
+            seen = {}
+
+            def wait(**kwargs):
+                seen.update(kwargs)
+                return entry
+
+            start_wait.main(argv, lean="/real/lean", log=str(log), wait=wait)
             exec_lean.assert_called_once_with("/real/lean", argv)
             self.assertEqual(json.loads(log.read_text()), entry)
+            # The wait counts compilers by the path Lake ran, and locks the log.
+            self.assertEqual(seen["compiler"], "/toolchain/bin/lean")
+            self.assertIsInstance(seen["lock"], int)
 
     def test_a_failing_wait_still_starts_lean(self):
         with tempfile.TemporaryDirectory() as raw, mock.patch.object(start_wait, "exec_lean") as exec_lean:
@@ -191,7 +303,7 @@ class MainTests(unittest.TestCase):
     def test_an_unwritable_log_still_starts_lean(self):
         with mock.patch.object(start_wait, "exec_lean") as exec_lean:
             start_wait.main(["lean", "A.lean"], lean="/real/lean", log="/nonexistent/waits.jsonl",
-                            wait=lambda: {"outcome": "ready", "seconds": 1, "checks": 2})
+                            wait=lambda **_: {"outcome": "ready", "seconds": 1, "checks": 2})
             exec_lean.assert_called_once()
 
 
@@ -305,6 +417,35 @@ class ExecTests(unittest.TestCase):
         self.assertEqual(entry["outcome"], "capped")
         self.assertGreaterEqual(entry["seconds"], 3)
 
+    def test_a_running_compiler_holds_a_start_on_the_reservation(self):
+        # The interpreter binary stands in for the compiler, so the processes
+        # whose executable it is (this test and `running`) count as compilers.
+        source = SOURCE
+        for name, value in (
+            ("LEAN", str(PYTHON)), ("LOG", str(self.log)), ("MEMINFO", str(self.meminfo)),
+            ("CONFIG", str(self.directory / "config.json")),
+        ):
+            source = re.sub(rf"^{name} = .*$", f"{name} = {value!r}", source, count=1, flags=re.M)
+        source = re.sub(r"^MAX_WAIT_SECONDS = .*$", "MAX_WAIT_SECONDS = 3", source, flags=re.M)
+        wrapper = self.directory / "reserving" / "lean"
+        wrapper.parent.mkdir()
+        wrapper.write_text(f"#!{PYTHON} -IS\n{source}")
+        wrapper.chmod(0o555)
+        running = subprocess.Popen(
+            [str(wrapper), "-c", "import time; time.sleep(60)"], executable=str(PYTHON),
+        )
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        # 18 of 32 GiB used: room for one compile, but not on top of a 2 GiB
+        # reservation for each compiler already running.
+        self.meminfo.write_text(meminfo(32, 14))
+        result = subprocess.run([str(wrapper), "-c", "pass"], env={"PATH": "/usr/bin:/bin"}, timeout=60)
+        self.assertEqual(result.returncode, 0)
+        entry = json.loads(self.log.read_text())
+        self.assertEqual(entry["outcome"], "capped")
+        self.assertGreater(entry["reservation_checks"], 0)
+        self.assertGreaterEqual(entry["running"], 2)
+
     def test_unreadable_memory_runs_at_once(self):
         self.meminfo.unlink()
         process, _, _, recorded, _ = self.run_wrapper(["Mod.lean"])
@@ -382,8 +523,8 @@ class VerifierIntegrationTests(unittest.TestCase):
         self.assertIsNone(verifier.lean_start_wait_summary(log))
         lines = [
             {"outcome": "ready", "seconds": 4.25, "checks": 2},
-            {"outcome": "ready", "seconds": 10.5, "checks": 4},
-            {"outcome": "capped", "seconds": 600, "checks": 150},
+            {"outcome": "ready", "seconds": 10.5, "checks": 4, "reservation_checks": 3, "running": 9},
+            {"outcome": "capped", "seconds": 600, "checks": 150, "reservation_checks": "x"},
             {"outcome": "unreadable", "seconds": 0, "checks": 1, "error": "OSError"},
             {"outcome": "forged", "seconds": 5},
             {"outcome": "ready", "seconds": -5},
@@ -393,7 +534,8 @@ class VerifierIntegrationTests(unittest.TestCase):
         self.assertEqual(
             verifier.lean_start_wait_summary(log),
             "Lean start-time memory wait: 3 Lean starts waited for memory, 614.8 s in total "
-            "(longest 600.0 s); 1 reached the 600 s limit and started anyway; "
+            "(longest 600.0 s); 1 of them waited on the 2 GiB reservation for each compiler "
+            "already running; 1 reached the 600 s limit and started anyway; "
             "1 could not read memory use and started without waiting.",
         )
         self.assertIsNone(verifier.lean_start_wait_summary(self.directory / "missing"))

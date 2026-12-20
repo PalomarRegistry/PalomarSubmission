@@ -476,9 +476,10 @@ wait ([`docs/lean-start-wait.md`](docs/lean-start-wait.md)). Inside that phase's
 sandbox a verifier-written wrapper is bound read-only over the toolchain's
 `bin/lean`, and the unchanged toolchain, a read-only configuration file and a
 writable wait log are bound under `/run/palomar-lean-start-wait`. The wrapper
-only delays a compile while memory is nearly full, for at most 600 seconds, and
-then `exec`s the official compiler with the same arguments, environment, streams
-and process; Lake's environment is unchanged. The wait log is diagnostic and is
+only delays a compile while memory is nearly full, counting 2 GiB for each
+compiler already running, for at most 600 seconds, and then `exec`s the
+official compiler with the same arguments, environment, streams and process;
+Lake's environment is unchanged. The wait log is diagnostic and is
 summarised in the workflow log only. Every other phase, including the exports,
 `lake comparator` and the kernel checks, runs the official compiler directly.
 
