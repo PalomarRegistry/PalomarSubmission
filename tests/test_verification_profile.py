@@ -281,6 +281,18 @@ class VerificationProfileTests(unittest.TestCase):
         self.assertEqual(profile["limits"]["minimum_host_memory_bytes"], 200 * 1024**3)
         self.assertIn("MEMORY_MAX=200G", setup)
 
+    def test_only_the_baif_profile_caps_solution_build_threads(self):
+        catalogue = json.loads(Path("execution-profiles.json").read_text())
+        capped = {
+            name for name, profile in catalogue["profiles"].items()
+            if "solution_build_threads" in profile["limits"]
+        }
+        self.assertEqual(capped, {"palomar-baif-c8a-48xlarge-v1"})
+        self.assertEqual(
+            load_profile("palomar-baif-c8a-48xlarge-v1")["limits"]["solution_build_threads"], 32,
+        )
+        self.assertNotIn("solution_build_threads", load_profile("palomar-namespace-16x32-v1")["limits"])
+
     def test_catalogue_is_validated_by_shape(self):
         from scripts.verification_profile import load_catalogue
         good = json.loads(Path("execution-profiles.json").read_text())
@@ -328,6 +340,15 @@ class VerificationProfileTests(unittest.TestCase):
                 **namespace,
                 "limits": {"minimum_host_memory_bytes": 1, "job_timeout_minutes": 1,
                            "execution_budget_seconds": 61},
+            }}},
+            "unknown limit": {**good, "profiles": {"palomar-baif-c8a-48xlarge-v1": {
+                **baif, "limits": {**baif["limits"], "solution_build_jobs": 32},
+            }}},
+            "zero thread cap": {**good, "profiles": {"palomar-baif-c8a-48xlarge-v1": {
+                **baif, "limits": {**baif["limits"], "solution_build_threads": 0},
+            }}},
+            "thread cap is not an integer": {**good, "profiles": {"palomar-baif-c8a-48xlarge-v1": {
+                **baif, "limits": {**baif["limits"], "solution_build_threads": "32"},
             }}},
         }
         load_catalogue()

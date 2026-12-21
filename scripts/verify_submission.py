@@ -328,6 +328,9 @@ SANDBOX_ENVIRONMENT = (
     "PALOMAR_PROTECTED_CHALLENGE_MODULE",
     # Set only by the verifier, for con-ron's retry (CON_RON_RETRY_STACK_BYTES).
     "LEAN_STACK_SIZE_KB",
+    # Set only by the verifier, for the solution build on a profile that caps
+    # it (solution_build_threads in execution-profiles.json).
+    "LEAN_NUM_THREADS",
 )
 
 
@@ -461,6 +464,19 @@ VERIFICATION_LIMITS = VERIFICATION_PROFILE["limits"]
 # when that is longer, so one phase of a long operator-launched run is bounded
 # by the shared deadline rather than cut short below it.
 EXECUTION_BUDGET_SECONDS = max(12 * 60 * 60, VERIFICATION_LIMITS["execution_budget_seconds"])
+
+
+def solution_build_environment(environment: dict[str, str]) -> dict[str, str]:
+    """The solution build's environment, with the profile's Lean thread cap if it has one.
+
+    LEAN_NUM_THREADS sizes the Lean runtime's thread pool, in Lake (how many
+    compilers it runs at once) and in each compiler. Only the solution build
+    gets it; every other stage keeps the CPU count.
+    """
+    threads = VERIFICATION_LIMITS.get("solution_build_threads")
+    if threads is None:
+        return environment
+    return {**environment, "LEAN_NUM_THREADS": str(threads)}
 _EXECUTION_DEADLINE: float | None = None
 _MONOTONIC = time.monotonic
 _WALL_TIME = time.time
@@ -6575,6 +6591,7 @@ def execute(args: argparse.Namespace) -> int:
         env = os.environ.copy()
         env.pop("LAKE_PKG_URL_MAP", None)
         env.pop("LEAN_STACK_SIZE_KB", None)
+        env.pop("LEAN_NUM_THREADS", None)
         env.update(
             {
                 "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -7079,11 +7096,12 @@ def execute(args: argparse.Namespace) -> int:
         )
         require_protected_paths([start_wait.wrapper, start_wait.config], candidate_writable)
         tools.update(tool_snapshot([start_wait.wrapper, start_wait.config]))
+        solution_env = solution_build_environment(env)
         try:
             proc = sandboxed_run(
                 [str(lake), "build", report["comparator"]["solution_module"]],
                 cwd=source,
-                environment=env,
+                environment=solution_env,
                 writable_directories=candidate_writable,
                 readable_paths=readable_paths,
                 executable_paths=executable_paths,
