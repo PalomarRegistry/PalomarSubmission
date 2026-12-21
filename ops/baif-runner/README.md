@@ -47,6 +47,15 @@ The profile's choices, and why:
   comparator's kernel replay is mostly one thread, so pinning Palomar to a
   share would slow the build and not the comparator. Timings are therefore
   comparable with other runs only roughly.
+- **Solution build: 32 Lean threads** (`solution_build_threads` 32, passed to
+  that build alone as `LEAN_NUM_THREADS`). Lake runs one compiler per thread in
+  the Lean runtime's pool, and each compiler sizes its own pool the same way, so
+  uncapped the build runs 192 compilers of 192 threads each. Large projects'
+  compilers reach 6 to 15 GB each, far past 200 GiB at that width; the slice
+  then sits at its memory limit, throttled rather than killed, and makes almost
+  no progress. 32 keeps the build well parallel inside the memory, alongside the
+  start-time memory wait (`docs/lean-start-wait.md`). Every other stage keeps
+  all 192 CPUs.
 - **Memory: 200 GiB** (`MemoryMax=200G` on the `palomar-runner` user's slice,
   and `minimum_host_memory_bytes` exactly 200 GiB). That is more than three
   times the 64 GiB tier, and leaves about 170 GiB of physical memory for the

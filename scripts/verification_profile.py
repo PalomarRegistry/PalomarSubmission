@@ -39,6 +39,11 @@ OPERATOR_LABELS = {
 }
 CANONICAL_REPOSITORY = "PalomarRegistry/PalomarSubmission"
 CATALOGUE_LIMITS = {"minimum_host_memory_bytes", "job_timeout_minutes", "execution_budget_seconds"}
+# Optional. Caps the Lean thread pool (LEAN_NUM_THREADS) for the solution
+# build only, which bounds how many compilers Lake runs at once and how many
+# threads each one uses. Without it both follow the CPU count, which on a
+# 192-CPU host runs far more compilers than the profile's memory holds.
+OPTIONAL_CATALOGUE_LIMITS = {"solution_build_threads"}
 
 
 def _runner_is_approved(identifier: str, runner: Any) -> bool:
@@ -81,8 +86,8 @@ def load_catalogue() -> dict[str, Any]:
             set(selected) != {"runner", "limits"}
             or not _runner_is_approved(identifier, runner)
             or not isinstance(limits, dict)
-            or set(limits) != CATALOGUE_LIMITS
-            or any(type(limits[name]) is not int or limits[name] <= 0 for name in CATALOGUE_LIMITS)
+            or not CATALOGUE_LIMITS <= set(limits) <= CATALOGUE_LIMITS | OPTIONAL_CATALOGUE_LIMITS
+            or any(type(value) is not int or value <= 0 for value in limits.values())
             or limits["execution_budget_seconds"] > limits["job_timeout_minutes"] * 60
         ):
             raise VerificationProfileError(f"approved execution profile is malformed: {identifier}")
