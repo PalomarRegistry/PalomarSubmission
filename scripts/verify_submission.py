@@ -35,6 +35,7 @@ if __package__ in {None, ""}:
 
 from scripts import (  # noqa: E402
     confidential_source,
+    lean_start_wait,
     seccomp_filter,
     submission_contract,
 )
@@ -468,12 +469,16 @@ _RESOURCE_METRICS_PATH: Path | None = None
 _RESOURCE_DISK_PATH: Path | None = None
 
 
+def phase_memory_high_bytes() -> int:
+    return effective_memory_bytes() * VERIFICATION_LIMITS["memory_high_percent"] // 100
+
+
 def permissive_resource_properties() -> tuple[str, ...]:
     # Imported helpers also run inside the renderer's confined sanitizer, where
     # /proc is deliberately hidden. Only the outer supervisor needs host capacity.
     memory = effective_memory_bytes()
     return (
-        f"MemoryHigh={memory * VERIFICATION_LIMITS['memory_high_percent'] // 100}",
+        f"MemoryHigh={phase_memory_high_bytes()}",
         f"MemoryMax={memory * VERIFICATION_LIMITS['memory_max_percent'] // 100}",
         f"TasksMax={VERIFICATION_LIMITS['tasks_max']}",
         f"LimitNOFILE={VERIFICATION_LIMITS['open_files_max']}",
@@ -3287,6 +3292,7 @@ def bwrap_command(
     nested_sandbox: bool = False,
     sandbox_status_fd: int | None = None,
     seccomp_fd: int | None = None,
+    lean_start_wait: LeanStartWait | None = None,
 ) -> list[str]:
     """Build the outer, submission-wide bubblewrap policy.
 
@@ -3325,6 +3331,8 @@ def bwrap_command(
         result.extend(["--bind", str(directory), str(directory)])
     for path in sorted(set(writable_files)):
         result.extend(["--bind", str(path), str(path)])
+    if lean_start_wait is not None:
+        result.extend(lean_start_wait.bwrap_arguments())
     result.extend(["--remount-ro", "/"])
     for name in SANDBOX_ENVIRONMENT:
         value = environment.get(name)
@@ -3355,6 +3363,115 @@ def _merged_usr_symlinks() -> list[tuple[str, str]]:
         if top.is_symlink():
             result.append((name, os.readlink(top)))
     return result
+
+
+@dataclass(frozen=True)
+class LeanStartWait:
+    """The solution build's start-time memory wait (`scripts/lean_start_wait.py`).
+
+    Inside the sandbox the wrapper is bound over the official `bin/lean`, the
+    path Lake runs for every module, and the unchanged toolchain is bound at
+    `lean_start_wait.TOOLCHAIN`, where the wrapper `exec`s it. Lake's
+    environment, its sysroot and its `LEAN_PATH` stay exactly as without the
+    wrapper. Every other phase, including the exports, `lake comparator` and
+    the kernels, runs the official binary directly.
+    """
+
+    toolchain: Path
+    lean: Path
+    wrapper: Path
+    config: Path
+    log: Path
+
+    def bwrap_arguments(self) -> list[str]:
+        return [
+            "--ro-bind", str(self.toolchain), lean_start_wait.TOOLCHAIN,
+            "--ro-bind", str(self.config), lean_start_wait.CONFIG,
+            "--bind", str(self.log), lean_start_wait.LOG,
+            # Last, so it covers the official compiler bound at the same path.
+            "--ro-bind", str(self.wrapper), str(self.lean),
+        ]
+
+
+def prepare_lean_start_wait(
+    directory: Path, *, lean_prefix: Path, lean: Path, python: Path, memory_high_bytes: int,
+) -> LeanStartWait:
+    """Write the wrapper, its configuration and an empty wait log to a fresh,
+    verifier-owned `directory`."""
+    lean_prefix = lean_prefix.resolve(strict=True)
+    lean = lean.resolve(strict=True)
+    if lean != lean_prefix / "bin" / "lean":
+        raise VerificationError("the Lean compiler is not the selected toolchain's bin/lean")
+    interpreter = str(python.resolve(strict=True))
+    # One kernel-parsed `#!` line: no whitespace in the path, within its length limit.
+    if any(character.isspace() for character in interpreter) or len(interpreter) > 200:
+        raise VerificationError("the verifier's Python path cannot start the Lean start-time wait")
+    source = Path(lean_start_wait.__file__).read_text(encoding="utf-8")
+    directory.mkdir(mode=0o700)
+    wrapper = directory / "lean"
+    wrapper.write_text(f"#!{interpreter} -IS\n{source}", encoding="utf-8")
+    wrapper.chmod(0o555)
+    config = directory / "config.json"
+    config.write_text(json.dumps({"memory_high_bytes": int(memory_high_bytes)}), encoding="utf-8")
+    config.chmod(0o444)
+    log = directory / "waits.jsonl"
+    log.touch(mode=0o600)
+    return LeanStartWait(toolchain=lean_prefix, lean=lean, wrapper=wrapper, config=config, log=log)
+
+
+LEAN_START_WAIT_LOG_BYTES = 4 * 1024**2
+
+
+def lean_start_wait_summary(log: Path) -> str | None:
+    """One line for the workflow log about the Lean starts that waited.
+
+    The log is writable by the build, so it is read with a size bound and
+    malformed lines are skipped. It informs operators only.
+    """
+    try:
+        with log.open("rb") as stream:
+            data = stream.read(LEAN_START_WAIT_LOG_BYTES)
+    except OSError:
+        return None
+    outcomes = {"ready": 0, "capped": 0, "unreadable": 0}
+    reserved = 0
+    total = longest = 0.0
+    for line in data.splitlines():
+        try:
+            entry = json.loads(line)
+            outcome, seconds = entry["outcome"], float(entry["seconds"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if outcome not in outcomes or not 0 <= seconds <= EXECUTION_BUDGET_SECONDS:
+            continue
+        outcomes[outcome] += 1
+        total += seconds
+        longest = max(longest, seconds)
+        checks = entry.get("reservation_checks")
+        if outcome != "unreadable" and type(checks) is int and checks > 0:
+            reserved += 1
+    waited = outcomes["ready"] + outcomes["capped"]
+    if not waited and not outcomes["unreadable"]:
+        return None
+    parts = [
+        f"{waited} Lean start{'s' if waited != 1 else ''} waited for memory, "
+        f"{total:.1f} s in total (longest {longest:.1f} s)"
+    ]
+    if reserved:
+        parts.append(
+            f"{reserved} of them waited on the {lean_start_wait.RESERVATION_BYTES // 1024**3} GiB "
+            "reservation for each compiler already running"
+        )
+    if outcomes["capped"]:
+        parts.append(
+            f"{outcomes['capped']} reached the {lean_start_wait.MAX_WAIT_SECONDS} s limit "
+            "and started anyway"
+        )
+    if outcomes["unreadable"]:
+        parts.append(
+            f"{outcomes['unreadable']} could not read memory use and started without waiting"
+        )
+    return "Lean start-time memory wait: " + "; ".join(parts) + "."
 
 
 def append_resource_outcome(
@@ -3407,6 +3524,7 @@ def sandboxed_run(
     resource_properties: tuple[str, ...] = (),
     nested_sandbox: bool = False,
     stdout_path: Path | None = None,
+    lean_start_wait: LeanStartWait | None = None,
 ) -> subprocess.CompletedProcess[str]:
     timeout = _deadline_timeout(timeout, command)
     verify_tool_snapshot(tools)
@@ -3425,6 +3543,7 @@ def sandboxed_run(
         nested_sandbox=nested_sandbox,
         sandbox_status_fd=SANDBOX_STATUS_FD,
         seccomp_fd=SECCOMP_FD,
+        lean_start_wait=lean_start_wait,
     )
     phase = _RESOURCE_PHASE or Path(command[0]).name[:80] or "phase"
     unit_name = f"palomar-{secrets.token_hex(12)}"
@@ -6949,17 +7068,33 @@ def execute(args: argparse.Namespace) -> int:
         # where the submitted code runs.
         report["stage"] = "solution-build"
         guarded_write()
-        proc = sandboxed_run(
-            [str(lake), "build", report["comparator"]["solution_module"]],
-            cwd=source,
-            environment=env,
-            writable_directories=candidate_writable,
-            readable_paths=readable_paths,
-            executable_paths=executable_paths,
-            tools=tools,
-            timeout=EXECUTION_BUDGET_SECONDS,
-            check=False,
+        # Only this build starts Lean behind the start-time memory wait; see
+        # docs/lean-start-wait.md. It delays compiler starts and changes nothing else.
+        start_wait = prepare_lean_start_wait(
+            work / "lean-start-wait",
+            lean_prefix=lean_prefix,
+            lean=lean,
+            python=python,
+            memory_high_bytes=phase_memory_high_bytes(),
         )
+        require_protected_paths([start_wait.wrapper, start_wait.config], candidate_writable)
+        tools.update(tool_snapshot([start_wait.wrapper, start_wait.config]))
+        try:
+            proc = sandboxed_run(
+                [str(lake), "build", report["comparator"]["solution_module"]],
+                cwd=source,
+                environment=env,
+                writable_directories=candidate_writable,
+                readable_paths=readable_paths,
+                executable_paths=executable_paths,
+                tools=tools,
+                timeout=EXECUTION_BUDGET_SECONDS,
+                check=False,
+                lean_start_wait=start_wait,
+            )
+        finally:
+            if note := lean_start_wait_summary(start_wait.log):
+                print(note, flush=True)
         build_error = solution_build_failure(report, proc)
         if build_error is not None:
             return stop(build_error, "solution-build")

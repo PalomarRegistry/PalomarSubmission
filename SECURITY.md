@@ -471,6 +471,18 @@ minimum host memory, and free workspace before tool installation. The report
 records that host snapshot and the effective percentage-based memory thresholds;
 it is not a reservation or a promise about later free capacity.
 
+The Solution build alone starts each Lean compiler behind a start-time memory
+wait ([`docs/lean-start-wait.md`](docs/lean-start-wait.md)). Inside that phase's
+sandbox a verifier-written wrapper is bound read-only over the toolchain's
+`bin/lean`, and the unchanged toolchain, a read-only configuration file and a
+writable wait log are bound under `/run/palomar-lean-start-wait`. The wrapper
+only delays a compile while memory is nearly full, counting 2 GiB for each
+compiler already running, for at most 600 seconds, and then `exec`s the
+official compiler with the same arguments, environment, streams and process;
+Lake's environment is unchanged. The wait log is diagnostic and is
+summarised in the workflow log only. Every other phase, including the exports,
+`lake comparator` and the kernel checks, runs the official compiler directly.
+
 Each hosted or Namespace profile supplies 330 minutes of verifier capacity
 inside its 350-minute job, and the operator-launched
 `palomar-aws-r7i-16xlarge-v1` and the operator-provided
