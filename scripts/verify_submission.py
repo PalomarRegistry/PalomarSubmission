@@ -72,14 +72,10 @@ STANDARD_AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
 # runs as an advisory checker. A maintainer-pinned con-ron release may be
 # selected in `checker-revisions.json`.
 PROTECTED_KERNELS: tuple[tuple[str, str], ...] = ()
-# #157/#158 measured the 734 MB li2 export at about 10.7 GiB for the
-# comparator phase with 2 workers, versus 17.6 GiB with 4. Two leaves
-# headroom on the 16 GB standard runner; total runtime was about
-# 25 minutes at either count. Use the same count across runner profiles.
-# Revisit this limit when runner memory capacity or con-ron's memory/
-# parallelism implementation changes. Compare peak memory and runtime
-# on representative large exports before changing it.
-CON_RON_JOBS = 2
+# How many workers con-ron replays the export with comes from the profile
+# (`con_ron_jobs`; see con_ron_jobs below). DEFAULT_CON_RON_JOBS applies when
+# the profile does not set one.
+DEFAULT_CON_RON_JOBS = 2
 # con-ron's first attempt is capped at an hour, and at half of what is left,
 # so its retry always has at least as long. con-ron took 6,057 s on the four
 # colour entry, so a slow proof needs the retry: it may use half of the time
@@ -464,6 +460,19 @@ VERIFICATION_LIMITS = VERIFICATION_PROFILE["limits"]
 # when that is longer, so one phase of a long operator-launched run is bounded
 # by the shared deadline rather than cut short below it.
 EXECUTION_BUDGET_SECONDS = max(12 * 60 * 60, VERIFICATION_LIMITS["execution_budget_seconds"])
+
+
+def con_ron_jobs() -> int:
+    """How many workers con-ron replays the export with on this profile.
+
+    Each worker adds memory: #157/#158 measured the 734 MB li2 export at
+    about 10.7 GiB with 2 workers and 17.6 GiB with 4, with runtime about
+    25 minutes either way. 2 fits the smallest runners, so it is the default;
+    a profile with more memory sets `con_ron_jobs` in execution-profiles.json.
+    Compare peak memory and runtime on representative large exports before
+    changing a profile's count.
+    """
+    return VERIFICATION_LIMITS.get("con_ron_jobs", DEFAULT_CON_RON_JOBS)
 
 
 def solution_build_environment(environment: dict[str, str]) -> dict[str, str]:
@@ -5658,7 +5667,7 @@ def con_ron_retry_budget() -> int:
 
 def con_ron_retry_stack_kb() -> int:
     """Each retry worker's stack: 4 GiB, or less when the job's memory is small."""
-    memory_share = effective_memory_bytes() // (2 * CON_RON_JOBS)
+    memory_share = effective_memory_bytes() // (2 * con_ron_jobs())
     return max(1, min(CON_RON_RETRY_STACK_BYTES, memory_share) // 1024)
 
 
@@ -5687,7 +5696,7 @@ def replay_checker(
     from scripts.kernel_outcomes import checker_outcome
 
     scratch.mkdir(parents=True)
-    argv = [str(binary), f"--jobs={CON_RON_JOBS}", "--verified", str(solution_export)]
+    argv = [str(binary), f"--jobs={con_ron_jobs()}", "--verified", str(solution_export)]
     try:
         remaining = _remaining_seconds()
         if remaining is not None:

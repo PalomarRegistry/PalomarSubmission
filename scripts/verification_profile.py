@@ -43,7 +43,10 @@ CATALOGUE_LIMITS = {"minimum_host_memory_bytes", "job_timeout_minutes", "executi
 # build only, which bounds how many compilers Lake runs at once and how many
 # threads each one uses. Without it both follow the CPU count, which on a
 # 192-CPU host runs far more compilers than the profile's memory holds.
-OPTIONAL_CATALOGUE_LIMITS = {"solution_build_threads"}
+# Optional. How many workers con-ron, the mandatory second kernel, replays
+# the export with. Memory grows with each worker, so a profile without it
+# keeps the 2 that fit the smallest runners; larger profiles set more.
+OPTIONAL_CATALOGUE_LIMITS = {"solution_build_threads", "con_ron_jobs"}
 
 
 def _runner_is_approved(identifier: str, runner: Any) -> bool:

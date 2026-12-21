@@ -50,7 +50,8 @@
       "limits": {
         "minimum_host_memory_bytes": 64424509440,
         "job_timeout_minutes": 350,
-        "execution_budget_seconds": 19800
+        "execution_budget_seconds": 19800,
+        "con_ron_jobs": 8
       }
     },
     "palomar-aws-r7i-16xlarge-v1": {
@@ -66,7 +67,8 @@
       "limits": {
         "minimum_host_memory_bytes": 515396075520,
         "job_timeout_minutes": 1440,
-        "execution_budget_seconds": 82800
+        "execution_budget_seconds": 82800,
+        "con_ron_jobs": 32
       }
     },
     "palomar-baif-c8a-48xlarge-v1": {
@@ -83,7 +85,8 @@
         "minimum_host_memory_bytes": 214748364800,
         "job_timeout_minutes": 1440,
         "execution_budget_seconds": 82800,
-        "solution_build_threads": 32
+        "solution_build_threads": 32,
+        "con_ron_jobs": 32
       }
     }
   }

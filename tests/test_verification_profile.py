@@ -293,6 +293,21 @@ class VerificationProfileTests(unittest.TestCase):
         )
         self.assertNotIn("solution_build_threads", load_profile("palomar-namespace-16x32-v1")["limits"])
 
+    def test_con_ron_jobs_grow_with_profile_memory(self):
+        catalogue = json.loads(Path("execution-profiles.json").read_text())
+        jobs = {
+            name: profile["limits"].get("con_ron_jobs", 2)
+            for name, profile in catalogue["profiles"].items()
+        }
+        self.assertEqual(jobs, {
+            "palomar-namespace-8x16-v1": 2,
+            "palomar-namespace-16x32-v1": 2,
+            "palomar-namespace-32x64-v1": 8,
+            "palomar-aws-r7i-16xlarge-v1": 32,
+            "palomar-baif-c8a-48xlarge-v1": 32,
+        })
+        self.assertEqual(load_profile("palomar-baif-c8a-48xlarge-v1")["limits"]["con_ron_jobs"], 32)
+
     def test_catalogue_is_validated_by_shape(self):
         from scripts.verification_profile import load_catalogue
         good = json.loads(Path("execution-profiles.json").read_text())
@@ -349,6 +364,9 @@ class VerificationProfileTests(unittest.TestCase):
             }}},
             "thread cap is not an integer": {**good, "profiles": {"palomar-baif-c8a-48xlarge-v1": {
                 **baif, "limits": {**baif["limits"], "solution_build_threads": "32"},
+            }}},
+            "zero con-ron jobs": {**good, "profiles": {"palomar-baif-c8a-48xlarge-v1": {
+                **baif, "limits": {**baif["limits"], "con_ron_jobs": 0},
             }}},
         }
         load_catalogue()
