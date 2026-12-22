@@ -221,8 +221,9 @@ and it means the comparator never checks that the exports match the project:
 Palomar produced both, from the canonical Challenge and the verified checkout,
 and that is where the trust sits. The judge phase runs under a policy of its
 own that binds no candidate tree at all: the two exports, the protected
-configuration, the toolchain, the system directories and a fresh scratch
-directory. It is the one phase that keeps user namespaces, because the
+configuration, the toolchain, the system directories, a read-only
+`/etc/passwd` (from Lean v4.38.0-rc1 the comparator looks up its own user to
+refuse running as root) and a fresh scratch directory. It is the one phase that keeps user namespaces, because the
 comparator nests its own bubblewrap around each kernel run, with
 `COMPARATOR_BWRAP` pointing it at the same bubblewrap build as the outer
 sandbox.
@@ -352,8 +353,8 @@ plausibly named definition. A reviewer still has to read the pinned source and
 the definitions it uses; the core-notation rendering closes notation and macro
 spoofing only.
 
-The toolchain's `lake`, `lean`, `leanexport`, `leanchecker` and `nanoda_bin`,
-the selected `con-ron`, bubblewrap, the supervisor scripts, the protected Comparator
+The toolchain's `lake`, `lean`, `leanexport`, `leanchecker` and `nanoda_bin`
+(when it bundles one), the selected `con-ron`, bubblewrap, the supervisor scripts, the protected Comparator
 configuration, both exports and the verifier script are outside the writable
 allowlist. Their hashes are captured before any project configuration executes
 and checked before and after sandboxed phases.
@@ -395,8 +396,12 @@ checker decides in its place. NanoDa is advisory: its
 acceptance is recorded, its recognised capacity failures (its 31-bit index
 limit, stack overflow, the time and memory caps of its phase) are reported as
 non-retryable warnings, and any other NanoDa failure blocks as a rejection.
+Lean v4.38.0-rc1 and later do not bundle NanoDa, and no published NanoDa
+reads their export format; for those toolchains alone, an absent `nanoda_bin`
+is recorded as a skipped advisory attempt instead of refusing the toolchain.
+A `nanoda_bin` that is present but unusable is still refused.
 Positive and ill-typed negative controls for con-ron (with its default and
-its retry stack) and NanoDa prevent a broken checker
+its retry stack) and NanoDa, whenever it runs, prevent a broken checker
 from silently declining, or failing on, every submission. The record therefore
 carries the lean4 commit the toolchain's release tag names, resolved from the
 tag rather than from a table (a table is a second place for the answer to be

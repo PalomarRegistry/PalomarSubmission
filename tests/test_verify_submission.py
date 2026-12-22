@@ -5387,17 +5387,57 @@ class LakeComparatorTests(unittest.TestCase):
     def test_the_toolchain_must_bundle_every_tool_that_judges(self):
         with tempfile.TemporaryDirectory() as directory:
             prefix = self.toolchain(Path(directory))
-            tools = verifier.toolchain_tools(prefix)
+            tools = verifier.toolchain_tools(prefix, "leanprover/lean4:v4.37.1")
             self.assertEqual(set(tools), set(verifier.TOOLCHAIN_TOOLS))
             # Lean's kernel is the only kernel `lake comparator` runs; the
             # second kernel and NanoDa replay the protected export separately.
             self.assertEqual(verifier.protected_kernels(tools), {})
             (prefix / "bin" / "con-ron").unlink()
+            for toolchain in ("leanprover/lean4:v4.37.1", "leanprover/lean4:v4.38.0-rc2"):
+                with self.subTest(toolchain=toolchain), self.assertRaises(VerificationError) as raised:
+                    verifier.toolchain_tools(prefix, toolchain)
+                self.assertEqual(raised.exception.code, "palomar.toolchain_incomplete")
+                self.assertEqual(raised.exception.owner, "palomar")
+                self.assertIn("con-ron", str(raised.exception))
+
+    def test_nanoda_may_be_absent_only_from_toolchains_lean_ships_without_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = self.toolchain(Path(directory))
+            (prefix / "bin" / "nanoda_bin").unlink()
+            for toolchain in ("leanprover/lean4:v4.35.0-rc2", "leanprover/lean4:v4.37.1"):
+                with self.subTest(toolchain=toolchain), self.assertRaises(VerificationError) as raised:
+                    verifier.toolchain_tools(prefix, toolchain)
+                self.assertEqual(raised.exception.code, "palomar.toolchain_incomplete")
+                self.assertIn("nanoda_bin", str(raised.exception))
+            for toolchain in (
+                "leanprover/lean4:v4.38.0-rc1", "leanprover/lean4:v4.38.0-rc2",
+                "leanprover/lean4:v4.38.0", "leanprover/lean4:v4.39.0-rc1",
+            ):
+                with self.subTest(toolchain=toolchain):
+                    tools = verifier.toolchain_tools(prefix, toolchain)
+                    self.assertEqual(set(tools), set(verifier.TOOLCHAIN_TOOLS) - {"nanoda_bin"})
+            # A toolchain that bundles NanoDa again has it run.
+            (prefix / "bin" / "nanoda_bin").write_text("#!/bin/sh\n")
+            (prefix / "bin" / "nanoda_bin").chmod(0o755)
+            tools = verifier.toolchain_tools(prefix, "leanprover/lean4:v4.38.0-rc2")
+            self.assertEqual(set(tools), set(verifier.TOOLCHAIN_TOOLS))
+            # A NanoDa that is present but unusable is still refused.
+            (prefix / "bin" / "nanoda_bin").chmod(0o644)
             with self.assertRaises(VerificationError) as raised:
-                verifier.toolchain_tools(prefix)
-            self.assertEqual(raised.exception.code, "palomar.toolchain_incomplete")
-            self.assertEqual(raised.exception.owner, "palomar")
-            self.assertIn("con-ron", str(raised.exception))
+                verifier.toolchain_tools(prefix, "leanprover/lean4:v4.38.0-rc2")
+            self.assertIn("nanoda_bin", str(raised.exception))
+            (prefix / "bin" / "nanoda_bin").unlink()
+            (prefix / "bin" / "nanoda_bin").symlink_to(prefix / "bin" / "absent")
+            with self.assertRaises(VerificationError) as raised:
+                verifier.toolchain_tools(prefix, "leanprover/lean4:v4.38.0-rc2")
+            self.assertIn("nanoda_bin", str(raised.exception))
+
+    def test_an_unbundled_nanoda_is_recorded_as_skipped_and_never_as_a_verdict(self):
+        attempt = verifier.nanoda_not_bundled("leanprover/lean4:v4.38.0-rc2")
+        self.assertEqual(attempt["name"], "nanoda")
+        self.assertEqual((attempt["status"], attempt["reason"]), ("skipped", "not-bundled"))
+        self.assertNotIn(attempt["status"], ("accepted", "rejected"))
+        self.assertIn("v4.38.0-rc2", attempt["detail"])
 
     def test_primitive_targets_are_read_from_the_toolchains_own_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -5837,6 +5877,10 @@ class LakeComparatorTests(unittest.TestCase):
             self.assertIn("--setenv COMPARATOR_BWRAP /opt/bwrap", joined)
             self.assertNotIn("LEAN_PATH", joined)
             self.assertTrue((root / "judge" / "project").is_dir())
+            # From v4.38 the comparator looks its own user up before any kernel runs.
+            if Path("/etc/passwd").is_file():
+                self.assertIn("--ro-bind /etc/passwd /etc/passwd", joined)
+            self.assertNotIn("/etc/shadow", joined)
 
 
 class MetadataShapeTests(unittest.TestCase):
