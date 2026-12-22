@@ -221,8 +221,9 @@ and it means the comparator never checks that the exports match the project:
 Palomar produced both, from the canonical Challenge and the verified checkout,
 and that is where the trust sits. The judge phase runs under a policy of its
 own that binds no candidate tree at all: the two exports, the protected
-configuration, the toolchain, the system directories and a fresh scratch
-directory. It is the one phase that keeps user namespaces, because the
+configuration, the toolchain, the system directories, a read-only
+`/etc/passwd` (from Lean v4.38.0-rc1 the comparator looks up its own user to
+refuse running as root) and a fresh scratch directory. It is the one phase that keeps user namespaces, because the
 comparator nests its own bubblewrap around each kernel run, with
 `COMPARATOR_BWRAP` pointing it at the same bubblewrap build as the outer
 sandbox.

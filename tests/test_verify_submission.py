@@ -5877,6 +5877,10 @@ class LakeComparatorTests(unittest.TestCase):
             self.assertIn("--setenv COMPARATOR_BWRAP /opt/bwrap", joined)
             self.assertNotIn("LEAN_PATH", joined)
             self.assertTrue((root / "judge" / "project").is_dir())
+            # From v4.38 the comparator looks its own user up before any kernel runs.
+            if Path("/etc/passwd").is_file():
+                self.assertIn("--ro-bind /etc/passwd /etc/passwd", joined)
+            self.assertNotIn("/etc/shadow", joined)
 
 
 class MetadataShapeTests(unittest.TestCase):

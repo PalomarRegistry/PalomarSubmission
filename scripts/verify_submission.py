@@ -6214,6 +6214,18 @@ def verify_export(output: Path) -> None:
         raise VerificationError(f"export does not start with the exporter's header: {output.name}")
 
 
+def judge_account_paths() -> list[Path]:
+    """The account database `lake comparator` looks itself up in, read-only.
+
+    From Lean v4.38.0-rc1, `lake comparator` refuses to run as root, and finds
+    out by looking up its own user in the account database before it starts
+    any kernel; without `/etc/passwd` the lookup fails and every kernel run
+    errors. Only this phase gets it, and no candidate code runs here.
+    """
+    path = Path("/etc/passwd")
+    return sorted({path.absolute(), path.resolve()}) if path.is_file() else []
+
+
 def judge_exports(
     *,
     lake: Path,
@@ -6277,7 +6289,7 @@ def judge_exports(
         writable_directories=[scratch.resolve()],
         readable_paths=sorted({
             config.resolve(), challenge_export.resolve(), solution_export.resolve(),
-            *system_readable_paths(),
+            *system_readable_paths(), *judge_account_paths(),
         }),
         executable_paths=sorted({lean_prefix, bwrap, *system_executables}),
         tools=tools,
