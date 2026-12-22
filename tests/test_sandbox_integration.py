@@ -56,7 +56,9 @@ class SandboxIntegrationTests(unittest.TestCase):
                     [str(lean), "--print-prefix"], check=True, capture_output=True, text=True,
                 ).stdout.strip()
             ).resolve(strict=True)
-            lake = toolchain_tools(lean_prefix)["lake"]
+            lake = toolchain_tools(
+                lean_prefix, os.environ.get("PALOMAR_TEST_TOOLCHAIN", "leanprover/lean4:v4.35.0-rc2"),
+            )["lake"]
             python = Path(sys.executable).resolve(strict=True)
             executable_paths = [lean_prefix, python.parent.parent, python, lean, lake]
             for raw in ("/usr", "/bin", "/lib", "/lib64", "/nix/store"):
@@ -442,12 +444,13 @@ supportInterpreter = true
             lean = Path(os.environ["PALOMAR_TEST_LEAN"]).resolve(strict=True)
             lean_prefix = lean.parent.parent
             bwrap = Path(os.environ["PALOMAR_BWRAP"]).resolve(strict=True)
-            bundled = toolchain_tools(lean_prefix)
+            toolchain = os.environ.get("PALOMAR_TEST_TOOLCHAIN", "leanprover/lean4:v4.35.0-rc2")
+            bundled = toolchain_tools(lean_prefix, toolchain)
             kernels = protected_kernels(bundled)
             # The toolchain's second-kernel checkers, or the pinned release's
             # for a toolchain older than it, exactly as a submission gets them.
             checkers, _ = materialize_checkers(
-                os.environ.get("PALOMAR_TEST_TOOLCHAIN", "leanprover/lean4:v4.35.0-rc2"),
+                toolchain,
                 {**bundled_checkers(lean_prefix), "con-ron": bundled["con-ron"]},
                 work / "checkers",
             )
@@ -473,7 +476,7 @@ supportInterpreter = true
                 bwrap=bwrap,
                 kernels=kernels,
                 checkers=checkers,
-                nanoda_binary=bundled["nanoda_bin"],
+                nanoda_binary=bundled.get("nanoda_bin"),
                 primitives=primitives,
                 environment=environment,
                 executable_paths=executable_paths,
@@ -484,6 +487,11 @@ supportInterpreter = true
             self.assertTrue((preflight / "exports" / "PalomarPreflightWrong.export").is_file())
             for scratch in ("judge-PalomarPreflightSolution", "judge-PalomarPreflightWrong"):
                 self.assertTrue((preflight / scratch / "project").is_dir())
+            # NanoDa's controls run exactly when the toolchain bundles NanoDa.
+            for solution in ("PalomarPreflightSolution", "PalomarPreflightIllTyped"):
+                self.assertEqual(
+                    (preflight / f"nanoda-{solution}").is_dir(), "nanoda_bin" in bundled, solution,
+                )
 
             config = json.loads((preflight / "comparator.json").read_text())
             exports = preflight / "exports"

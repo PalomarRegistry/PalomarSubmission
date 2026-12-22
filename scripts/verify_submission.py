@@ -99,6 +99,12 @@ NANODA_THREADS = 4
 REPORT_RESERVE_SECONDS = 60
 # The toolchain binaries a verification runs, each digested into the record.
 TOOLCHAIN_TOOLS = ("lake", "lean", "leanexport", "leanchecker", "nanoda_bin", "con-ron")
+# Lean stopped bundling NanoDa with v4.38.0-rc1 until it catches up with the
+# kernel renovation (leanprover/lean4#16903). No published NanoDa reads the
+# 3.2.0 export format those toolchains write: the v4.37 one refuses it. From
+# that release on, NanoDa runs when the toolchain bundles it, and otherwise the
+# report records that it did not run. Every earlier toolchain must bundle it.
+NANODA_UNBUNDLED_SINCE = "v4.38.0-rc1"
 BWRAP_SOURCE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 # `lake comparator` exits 2 when it could not run at all and 1 both when it has
 # found against the submission and when a step of its own failed. What it
@@ -5743,9 +5749,24 @@ def bwrap_source_tag_from_installer() -> str:
     return f"v{match.group(1)}"
 
 
-def toolchain_tools(lean_prefix: Path) -> dict[str, Path]:
-    """The bundled binaries a verification runs, or a refusal naming the missing ones."""
+def nanoda_may_be_unbundled(toolchain: str) -> bool:
+    """Whether `toolchain` is a release Lean may ship without NanoDa."""
+    return parse_lean_version(toolchain, TOOLCHAIN_RE) >= parse_lean_version(
+        NANODA_UNBUNDLED_SINCE, VERSION_RE
+    )
+
+
+def toolchain_tools(lean_prefix: Path, toolchain: str) -> dict[str, Path]:
+    """The bundled binaries a verification runs, or a refusal naming the missing ones.
+
+    `nanoda_bin` is left out, rather than refused, only when nothing at all is
+    at its path in a toolchain at or after NANODA_UNBUNDLED_SINCE. One that is
+    there but unusable is refused like any other tool.
+    """
     tools = {name: lean_prefix / "bin" / name for name in TOOLCHAIN_TOOLS}
+    nanoda = tools["nanoda_bin"]
+    if not nanoda.is_symlink() and not nanoda.exists() and nanoda_may_be_unbundled(toolchain):
+        del tools["nanoda_bin"]
     missing = [
         name for name, path in tools.items()
         if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK)
@@ -5946,6 +5967,14 @@ def replay_nanoda(
     result["argv"] = argv[:1]
     result["budget_seconds"] = max(0, timeout)
     return result
+
+
+def nanoda_not_bundled(toolchain: str) -> dict[str, Any]:
+    """The NanoDa attempt recorded when the toolchain does not bundle NanoDa."""
+    return {
+        "name": "nanoda", "status": "skipped", "reason": "not-bundled", "exit_code": None,
+        "detail": f"{toolchain} does not bundle nanoda_bin", "argv": [], "budget_seconds": 0,
+    }
 
 
 def strip_primitive_list_comments(text: str) -> str | None:
@@ -6416,7 +6445,9 @@ def comparator_preflight(
     # con-ron, with its default and its retry stack, and the advisory NanoDa
     # must accept the positive control and reject the ill-typed negative
     # control. A broken or incompatible executable must never silently
-    # decline, or fail on, every real submission.
+    # decline, or fail on, every real submission. NanoDa's controls run
+    # whenever NanoDa will: `nanoda_binary` is None only when the toolchain
+    # does not bundle it (see NANODA_UNBUNDLED_SINCE), and then it runs nowhere.
     checkers = checkers or {"con-ron": lean_prefix / "bin" / "con-ron"}
     for solution, expected in (("PalomarPreflightSolution", "accepted"),
                                ("PalomarPreflightIllTyped", "rejected")):
@@ -6433,8 +6464,10 @@ def comparator_preflight(
                 raise failure(
                     f"{label} control expected {expected}, got {replay['status']}", replay["detail"]
                 )
+        if nanoda_binary is None:
+            continue
         advisory = replay_nanoda(
-            binary=nanoda_binary or lean_prefix / "bin" / "nanoda_bin", solution_export=exported,
+            binary=nanoda_binary, solution_export=exported,
             scratch=root / f"nanoda-{solution}", lean_prefix=lean_prefix,
             environment=environment, tools=control_tools,
             permitted_axioms=sorted(STANDARD_AXIOMS), timeout=min(timeout, NANODA_SECONDS),
@@ -6769,7 +6802,7 @@ def execute(args: argparse.Namespace) -> int:
             lake.relative_to(lean_prefix)
         except ValueError as error:
             raise VerificationError("Lake executable is outside the selected Lean toolchain") from error
-        bundled = toolchain_tools(lean_prefix)
+        bundled = toolchain_tools(lean_prefix, report["lean_toolchain"])
         if bundled["lean"] != lean or bundled["lake"] != lake:
             raise VerificationError("the Lean and Lake on PATH are not the selected toolchain's")
         from scripts.checker_updates import bundled_checkers, materialize_checkers
@@ -6926,7 +6959,7 @@ def execute(args: argparse.Namespace) -> int:
             bwrap=bwrap,
             kernels=kernels,
             checkers=checkers,
-            nanoda_binary=bundled["nanoda_bin"],
+            nanoda_binary=bundled.get("nanoda_bin"),
             primitives=primitives,
             environment=env,
             executable_paths=executable_paths,
@@ -7359,11 +7392,14 @@ def execute(args: argparse.Namespace) -> int:
 
         report["stage"] = "nanoda"
         guarded_write()
-        advisory = replay_nanoda(
-            binary=bundled["nanoda_bin"], solution_export=solution_export,
-            scratch=work / "nanoda", lean_prefix=lean_prefix, environment=env, tools=tools,
-            permitted_axioms=protected_config["permitted_axioms"],
-        )
+        if "nanoda_bin" in bundled:
+            advisory = replay_nanoda(
+                binary=bundled["nanoda_bin"], solution_export=solution_export,
+                scratch=work / "nanoda", lean_prefix=lean_prefix, environment=env, tools=tools,
+                permitted_axioms=protected_config["permitted_axioms"],
+            )
+        else:
+            advisory = nanoda_not_bundled(report["lean_toolchain"])
         report["kernel_attempts"].append(advisory)
         if advisory["status"] == "accepted":
             accepted.append({"name": "nanoda", "argv": advisory["argv"]})
@@ -7378,6 +7414,14 @@ def execute(args: argparse.Namespace) -> int:
                 ),
                 retryable=False,
             ), "nanoda")
+        elif advisory["reason"] == "not-bundled":
+            warning = (
+                f"advisory NanoDa did not run: {report['lean_toolchain']} does not bundle it; "
+                "this is not a rejection, and retrying will not change it. "
+                f"Lean's kernel and {decided['name']} accepted."
+            )
+            report["warnings"].append(warning)
+            print(f"::warning::{warning}", flush=True)
         else:
             warning = (
                 f"advisory NanoDa could not check the proof ({advisory['status']}: "

@@ -96,7 +96,7 @@ def main() -> int:
         raise VerificationError("required system tools are unavailable")
     printenv = Path(printenv_command).absolute()
     touch = Path(touch_command).absolute()
-    bundled = toolchain_tools(lean_prefix)
+    bundled = toolchain_tools(lean_prefix, (source / "lean-toolchain").read_text().strip())
     verify_release_commits(resolve_release_commit)
     checkers, checker_provenance = materialize_checkers(
         (source / "lean-toolchain").read_text().strip(),
@@ -195,7 +195,7 @@ def main() -> int:
         bwrap=bwrap,
         kernels=kernels,
         checkers=checkers,
-        nanoda_binary=bundled["nanoda_bin"],
+        nanoda_binary=bundled.get("nanoda_bin"),
         primitives=primitives,
         environment=environment,
         executable_paths=executable_paths,

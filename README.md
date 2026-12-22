@@ -311,7 +311,11 @@ sandboxes:
   NanoDa size limit (such as its 31-bit index capacity), stack overflow, or
   running out of time or memory is reported as a non-retryable warning, never
   as a rejection or a kernel disagreement. Any other NanoDa failure is treated
-  as a rejection.
+  as a rejection. Lean v4.38.0-rc1 and later ship without NanoDa until it
+  catches up with Lean's kernel changes, and no published NanoDa reads their
+  exports. For those toolchains NanoDa runs only if the toolchain bundles it;
+  otherwise `kernel_attempts` records it as `skipped` (`not-bundled`) and a
+  workflow warning says it did not run. Earlier toolchains must bundle it.
 
 Any rejection blocks acceptance (`palomar.kernel_disagreement`, for Palomar to
 examine; retrying the same commit gives the same result). con-ron's first
@@ -322,8 +326,8 @@ profile it can run for many hours. The retry gives each worker thread a 4 GiB
 stack through `LEAN_STACK_SIZE_KB` (a synthetic deep term that overflowed at
 1 GiB passed at 4 GiB), but never lets the workers' stacks together exceed
 half of the job's memory. Positive and ill-typed negative controls for
-con-ron, with its default and its retry stack, and for NanoDa must all pass
-before any submission is built. The report's `kernels` lists only the
+con-ron, with its default and its retry stack, and for NanoDa whenever it
+runs, must all pass before any submission is built. The report's `kernels` lists only the
 independent kernels that accepted the export; `kernel_attempts` records every
 attempt, including both con-ron attempts with their time limits and the
 retry's stack, and a workflow warning records a con-ron retry or an advisory
