@@ -33,6 +33,12 @@ AWS_PROVIDER = "aws-self-hosted"
 # profile id, a CPU floor, and dispatch-only resolution. The workflows also skip
 # the steps that need root there (see the `provider` output).
 BAIF_PROVIDER = "baif-self-hosted"
+# The shared BAIF slots (ops/baif-runner/shared): up to a few concurrent jobs,
+# each confined to 16 CPUs and 32 GiB like the default Namespace tier, which
+# the Submission Server routes a capped share of routine verification to and
+# falls back from to Namespace. Same provider and dispatch-only rule; its own
+# label, so it never takes the large BAIF profile's runner or the reverse.
+BAIF_SHARED_PROFILE = "palomar-baif-shared-16x32-v1"
 OPERATOR_LABELS = {
     AWS_PROVIDER: re.compile(r"^palomar-aws-[a-z0-9-]+-v\d+$"),
     BAIF_PROVIDER: re.compile(r"^palomar-baif-[a-z0-9-]+-v\d+$"),
@@ -96,15 +102,24 @@ def load_catalogue() -> dict[str, Any]:
             raise VerificationProfileError(f"approved execution profile is malformed: {identifier}")
     # Rendering builds one Challenge file against an accepted source, under a
     # fixed 12 GiB sandbox, whatever tier verification needed. This optional
-    # map moves it to a smaller Namespace runner; it names only Namespace
-    # profiles, so it can neither reach nor leave operator-launched capacity.
+    # map moves it to a smaller Namespace runner. Its target is always a
+    # Namespace profile, so a render never reaches operator-launched capacity.
+    # Its source is a Namespace profile or the shared BAIF slots' profile: a
+    # render inheriting that one leaves the host, so it never takes a slot's
+    # runner from routine verification. The source's timeout may not exceed
+    # the target's, so the inherited render timeout stays a Namespace one.
     render = catalogue.get("render", {})
     if set(catalogue) - {"schema_version", "default", "profiles", "render"} or not isinstance(render, dict):
         raise VerificationProfileError("approved execution profile catalogue is malformed")
     for source, target in render.items():
-        if not all(
-            catalogue["profiles"].get(name, {}).get("runner", {}).get("provider") == "namespace"
-            for name in (source, target)
+        source_profile = catalogue["profiles"].get(source, {})
+        target_profile = catalogue["profiles"].get(target, {})
+        if (
+            target_profile.get("runner", {}).get("provider") != "namespace"
+            or source_profile.get("runner", {}).get("provider") != "namespace"
+            and source != BAIF_SHARED_PROFILE
+            or source_profile.get("limits", {}).get("job_timeout_minutes", 0)
+            > target_profile.get("limits", {}).get("job_timeout_minutes", 0)
         ):
             raise VerificationProfileError(
                 f"render runner mapping must name approved Namespace profiles: {source}"

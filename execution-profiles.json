@@ -2,7 +2,8 @@
   "schema_version": 1,
   "default": "palomar-namespace-16x32-v1",
   "render": {
-    "palomar-namespace-16x32-v1": "palomar-namespace-8x16-v1"
+    "palomar-namespace-16x32-v1": "palomar-namespace-8x16-v1",
+    "palomar-baif-shared-16x32-v1": "palomar-namespace-8x16-v1"
   },
   "profiles": {
     "palomar-namespace-8x16-v1": {
@@ -87,6 +88,22 @@
         "execution_budget_seconds": 82800,
         "solution_build_threads": 32,
         "con_ron_jobs": 32
+      }
+    },
+    "palomar-baif-shared-16x32-v1": {
+      "runner": {
+        "provider": "baif-self-hosted",
+        "label": "palomar-baif-shared-16x32-v1",
+        "labels": [
+          "palomar-baif-shared-16x32-v1"
+        ],
+        "architecture": "x86_64",
+        "minimum_cpus": 16
+      },
+      "limits": {
+        "minimum_host_memory_bytes": 30064771072,
+        "job_timeout_minutes": 350,
+        "execution_budget_seconds": 19800
       }
     }
   }

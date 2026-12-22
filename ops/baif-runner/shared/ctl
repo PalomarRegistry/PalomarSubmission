@@ -1,0 +1,66 @@
+#!/bin/bash
+# Operator helper for Palomar's shared BAIF slots (root, on the host; mint-jit.sh calls it over ssh).
+#
+#   ctl status          slots, their loop and job units, spool, memory
+#   ctl need            slots whose loop runs and that have neither a spooled nor a current runner
+#   ctl names           runner names spooled or in use (mint-jit.sh cleanup keeps these registrations)
+#   ctl spool <slot>    read one just-in-time configuration on stdin into the slot's spool;
+#                       the runner name is the first line, the configuration the second
+#   ctl stop            stop every slot now and keep them stopped across reboots
+#   ctl start           enable and start every slot
+set -euo pipefail
+# shellcheck source=lib.sh
+. /opt/palomar-runner/shared/lib.sh
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+
+# shellcheck disable=SC2010 # names are checked by the pattern
+spooled() { ls -1 "$SPOOL" 2>/dev/null | grep -E '\.jit$' || true; }
+
+case "${1:-}" in
+  status)
+    if ps_big_job_active; then echo "large runner active: slots start no new runner"; fi
+    for s in $(ps_slots); do
+      ps_load_slot "$s"
+      uid=$(id -u "$U")
+      printf '%s: loop=%s job=%s current=%s spool=%s mem=%s peak=%s cpus=%s\n' "$s" \
+        "$(systemctl is-active "$LOOP_UNIT" || true)" "$(systemctl is-active "$JOB_UNIT" || true)" \
+        "$(cat "$RUN/current" 2>/dev/null || echo -)" "$(spooled | wc -l)" \
+        "$(systemctl show "user-$uid.slice" -p MemoryCurrent --value 2>/dev/null || echo -)" \
+        "$(systemctl show "user-$uid.slice" -p MemoryPeak --value 2>/dev/null || echo -)" "$CPUS"
+    done ;;
+  need)
+    ps_big_job_active && exit 0
+    for s in $(ps_slots); do
+      ps_load_slot "$s"
+      systemctl is-active --quiet "$LOOP_UNIT" || continue
+      [ -e "$RUN/current" ] && continue
+      [ -n "$(spooled)" ] && continue
+      echo "$s"
+    done ;;
+  names)
+    for s in $(ps_slots); do
+      ps_load_slot "$s"
+      cat "$RUN/current" 2>/dev/null || true
+      spooled | sed -E 's/^[0-9]+-//; s/\.jit$//'
+    done ;;
+  spool)
+    ps_load_slot "${2:-}"
+    systemctl is-active --quiet "$LOOP_UNIT" || { echo "slot $SLOT is stopped" >&2; exit 1; }
+    IFS= read -r name
+    IFS= read -r jit
+    [[ $name =~ $PS_NAME_RE && $name == palomar-baif-shared-$SLOT-* ]] || { echo "bad runner name" >&2; exit 1; }
+    [[ $jit =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "bad configuration" >&2; exit 1; }
+    umask 077
+    install -d -m 0700 "$SPOOL"
+    f=$SPOOL/$(date +%s)-$name.jit
+    printf '%s\n' "$jit" > "$f.tmp"
+    mv "$f.tmp" "$f"
+    echo "spooled $name" ;;
+  stop)
+    systemctl disable --now palomar-shared-runner.target
+    for s in $(ps_slots); do systemctl stop "palomar-shared-runner@$s.service" || true; done
+    echo "stopped all shared slots (disabled at boot); spooled configurations remain in $PS_STATE/<slot>/spool" ;;
+  start)
+    systemctl enable --now palomar-shared-runner.target ;;
+  *) sed -n '2,11p' "$0" >&2; exit 2 ;;
+esac
