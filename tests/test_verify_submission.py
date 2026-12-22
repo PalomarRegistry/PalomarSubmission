@@ -1095,6 +1095,115 @@ class VerifySubmissionTests(unittest.TestCase):
             self.assertGreater(record["max_rss_kib"], 0)
             self.assertGreaterEqual(record["peak_tasks_observed"], 1)
 
+    @staticmethod
+    def _resource_readings(phase, count, *, memory_kib=1024, elapsed=1.0):
+        readings = []
+        for _ in range(count):
+            readings.append({
+                "phase": phase, "elapsed_seconds": elapsed, "user_cpu_seconds": 2.0,
+                "system_cpu_seconds": 0.5, "max_rss_kib": memory_kib, "memory_source": "cgroup",
+                "peak_tasks_observed": 3, "workspace_disk_peak_bytes": 10, "returncode": 0,
+            })
+            readings.append({
+                "phase": f"{phase}:cgroup", "systemd_result": "success", "supervisor_timeout": False,
+                "memory_peak_bytes": memory_kib * 1024, "cpu_usage_nanoseconds": 1,
+                "memory_events": {"oom": 0, "oom_kill": 0}, "supervisor": "cgroup",
+                "deadline_fired": False,
+            })
+        return readings
+
+    @staticmethod
+    def _write_readings(path, readings):
+        path.write_text("".join(json.dumps(item) + "\n" for item in readings), encoding="utf-8")
+
+    def test_resource_evidence_keeps_every_reading_under_the_cap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            metrics = Path(temporary) / "metrics.jsonl"
+            readings = [
+                *self._resource_readings("setup", 3),
+                *self._resource_readings("comparator", 2, memory_kib=4096),
+            ]
+            self._write_readings(metrics, readings)
+            evidence = verifier.resource_metrics(metrics)
+        self.assertEqual(evidence["resource_usage"], readings)
+        setup, comparator = evidence["resource_summary"]
+        self.assertEqual(
+            setup,
+            {
+                "phase": "setup", "readings": 6, "readings_kept": 6, "commands": 3,
+                "elapsed_seconds": 3.0, "user_cpu_seconds": 6.0, "system_cpu_seconds": 1.5,
+                "memory_peak_bytes": 1024 * 1024, "peak_tasks_observed": 3,
+                "workspace_disk_peak_bytes": 10, "nonzero_returncodes": 0, "oom_kills": 0,
+                "deadline_fired": False, "supervisor_timeout": False,
+            },
+        )
+        self.assertEqual(comparator["phase"], "comparator")
+        self.assertEqual(comparator["memory_peak_bytes"], 4096 * 1024)
+
+    def test_resource_evidence_covers_every_phase_of_a_long_run(self):
+        # A long run used the whole old cap of 1,000 readings in trusted-roots,
+        # leaving nothing for the comparator and con-ron that came after it.
+        trusted = self._resource_readings("trusted-roots", 3000)
+        trusted[2000]["max_rss_kib"] = 9 * 1024 * 1024
+        trusted[4001]["memory_events"] = {"oom": 1, "oom_kill": 1}
+        readings = [
+            *self._resource_readings("setup", 4),
+            *trusted,
+            *self._resource_readings("comparator", 1, memory_kib=50 * 1024 * 1024, elapsed=7080.0),
+            *self._resource_readings("second-kernel", 2),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            metrics = Path(temporary) / "metrics.jsonl"
+            self._write_readings(metrics, readings)
+            self.assertGreater(metrics.stat().st_size, 1024 * 1024)
+            evidence = verifier.resource_metrics(metrics)
+        usage = evidence["resource_usage"]
+        self.assertLessEqual(len(usage), verifier.MAX_RESOURCE_READINGS)
+        self.assertEqual(sum(item["phase"].startswith("comparator") for item in usage), 2)
+        self.assertEqual(sum(item["phase"].startswith("second-kernel") for item in usage), 4)
+        self.assertEqual(sum(item["phase"].startswith("setup") for item in usage), 8)
+        order = ["setup", "trusted-roots", "comparator", "second-kernel"]
+        ranks = [order.index(item["phase"].removesuffix(":cgroup")) for item in usage]
+        self.assertEqual(ranks, sorted(ranks))
+        self.assertEqual(usage[-1], readings[-1])
+        self.assertIn(trusted[2000], usage)
+        self.assertIn(trusted[4001], usage)
+        self.assertIn(trusted[0], usage)
+        self.assertIn(trusted[-1], usage)
+        summary = {item["phase"]: item for item in evidence["resource_summary"]}
+        self.assertEqual(list(summary), ["setup", "trusted-roots", "comparator", "second-kernel"])
+        self.assertEqual(summary["trusted-roots"]["readings"], 6000)
+        self.assertEqual(summary["trusted-roots"]["commands"], 3000)
+        self.assertEqual(summary["trusted-roots"]["elapsed_seconds"], 3000.0)
+        self.assertEqual(summary["trusted-roots"]["memory_peak_bytes"], 9 * 1024 ** 3)
+        self.assertEqual(summary["trusted-roots"]["oom_kills"], 1)
+        self.assertEqual(
+            summary["trusted-roots"]["readings_kept"],
+            sum(item["phase"].startswith("trusted-roots") for item in usage),
+        )
+        self.assertEqual(summary["comparator"]["elapsed_seconds"], 7080.0)
+        self.assertEqual(summary["comparator"]["memory_peak_bytes"], 50 * 1024 ** 3)
+        self.assertEqual(
+            sum(item["readings_kept"] for item in summary.values()), len(usage)
+        )
+
+    def test_resource_evidence_ignores_malformed_readings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            metrics = Path(temporary) / "metrics.jsonl"
+            reading = self._resource_readings("setup", 1)[0]
+            metrics.write_bytes(
+                b"not json\n[1]\n{}\n" + b"x" * (verifier.MAX_RESOURCE_LINE_BYTES + 10) + b"\n"
+                + json.dumps(reading).encode() + b"\n\xff\n"
+            )
+            evidence = verifier.resource_metrics(metrics)
+            self.assertEqual(evidence["resource_usage"], [reading])
+            self.assertEqual(evidence["resource_summary"][0]["readings"], 1)
+            link = Path(temporary) / "link.jsonl"
+            link.symlink_to(metrics)
+            self.assertEqual(
+                verifier.resource_metrics(link), {"resource_usage": [], "resource_summary": []}
+            )
+
     def test_command_output_capture_is_bounded(self):
         with mock.patch("scripts.verify_submission.MAX_CAPTURE_BYTES", 1024):
             proc = run(

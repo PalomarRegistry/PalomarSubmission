@@ -106,6 +106,14 @@ code 137 do not authorize a retry; trusted cgroup telemetry and supervisor
 deadlines supply the structured resource evidence. Both Namespace profiles run
 the real sandbox boundary tests in CI.
 
+The mechanical report records that evidence in two lists. `resource_summary`
+has one entry for every phase that ran a supervised command, with its command
+count, the seconds spent in those commands, CPU time, peak memory, peak tasks,
+workspace disk use and any OOM kill or deadline. `resource_usage` keeps at most
+1,000 of the raw readings (two for each command), shared across the phases so
+that a long run keeps readings for its last phases too. Within its share each
+phase keeps its peak-memory reading and its failure readings first.
+
 For the rare project that neither Namespace tier can hold, a Technical
 Maintainer may select the operator-only `palomar-aws-r7i-16xlarge-v1` profile
 (64 CPU / 512 GiB, a 1,440-minute job with an 82,800-second budget). Its runner

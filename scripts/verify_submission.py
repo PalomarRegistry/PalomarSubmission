@@ -568,18 +568,155 @@ def now() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def resource_metrics(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > 1024 * 1024:
+# The report keeps at most this many detailed readings. A long run takes
+# thousands (two for every supervised command), so the list is thinned across
+# every phase instead of being cut off after the first phases that fill it.
+MAX_RESOURCE_READINGS = 1000
+# One summary per phase is always kept; the verifier has about thirty phases.
+MAX_RESOURCE_PHASES = 200
+MAX_RESOURCE_METRICS_BYTES = 64 * 1024 * 1024
+MAX_RESOURCE_LINE_BYTES = 64 * 1024
+
+
+def _number(value: Any) -> int | float:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _notable_reading(record: dict[str, Any]) -> bool:
+    """A reading worth keeping whatever the thinning: a failure or a limit reached."""
+    events = record.get("memory_events")
+    return bool(
+        _number(record.get("returncode"))
+        or (isinstance(events, dict) and _number(events.get("oom_kill")))
+        or record.get("supervisor_timeout") is True
+        or record.get("deadline_fired") is True
+        or record.get("systemd_result") not in {None, "success"}
+    )
+
+
+def _reading_memory_bytes(record: dict[str, Any]) -> int:
+    return int(max(_number(record.get("max_rss_kib")) * 1024, _number(record.get("memory_peak_bytes"))))
+
+
+def _spread(indices: list[int], count: int) -> list[int]:
+    """`count` of `indices`, evenly spaced and including the first and last."""
+    if count <= 0:
         return []
-    records: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines()[:1000]:
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
+    if count >= len(indices):
+        return list(indices)
+    if count == 1:
+        return [indices[0]]
+    last = len(indices) - 1
+    return [indices[round(i * last / (count - 1))] for i in range(count)]
+
+
+def _phase_quotas(sizes: list[int], budget: int) -> list[int]:
+    """Share the budget fairly: small phases keep everything, the rest split what is left."""
+    quotas = [0] * len(sizes)
+    pending = sorted(range(len(sizes)), key=lambda index: sizes[index])
+    while pending:
+        share = budget // len(pending)
+        index = pending[0]
+        if sizes[index] <= share:
+            quotas[index] = sizes[index]
+            budget -= sizes[index]
+            pending.pop(0)
             continue
-        if isinstance(value, dict):
-            records.append(value)
-    return records
+        extra = budget - share * len(pending)
+        for position, index in enumerate(pending):
+            quotas[index] = share + (1 if position < extra else 0)
+        break
+    return quotas
+
+
+def _thin_phase(records: list[dict[str, Any]], indices: list[int], quota: int) -> list[int]:
+    if quota >= len(indices):
+        return indices
+    peak = max(indices, key=lambda index: _reading_memory_bytes(records[index]))
+    notable = [index for index in indices if _notable_reading(records[index])]
+    chosen = list(dict.fromkeys([peak, *notable]))[:quota]
+    taken = set(chosen)
+    rest = [index for index in indices if index not in taken]
+    return sorted([*chosen, *_spread(rest, quota - len(chosen))])
+
+
+def _phase_summary(phase: str, records: list[dict[str, Any]], kept: int) -> dict[str, Any]:
+    observed = [record for record in records if not str(record.get("phase", "")).endswith(":cgroup")]
+    accounted = [record for record in records if str(record.get("phase", "")).endswith(":cgroup")]
+    return {
+        "phase": phase,
+        "readings": len(records),
+        "readings_kept": kept,
+        "commands": max(len(observed), len(accounted)),
+        # Supervised commands run one at a time, so their total is the time
+        # the phase spent running workloads.
+        "elapsed_seconds": round(sum(_number(record.get("elapsed_seconds")) for record in observed), 3),
+        "user_cpu_seconds": round(sum(_number(record.get("user_cpu_seconds")) for record in observed), 3),
+        "system_cpu_seconds": round(
+            sum(_number(record.get("system_cpu_seconds")) for record in observed), 3
+        ),
+        "memory_peak_bytes": max(_reading_memory_bytes(record) for record in records),
+        "peak_tasks_observed": int(max(_number(record.get("peak_tasks_observed")) for record in records)),
+        "workspace_disk_peak_bytes": int(
+            max(_number(record.get("workspace_disk_peak_bytes")) for record in records)
+        ),
+        "nonzero_returncodes": sum(1 for record in observed if _number(record.get("returncode"))),
+        "oom_kills": int(sum(
+            _number(events.get("oom_kill"))
+            for events in (record.get("memory_events") for record in accounted)
+            if isinstance(events, dict)
+        )),
+        "deadline_fired": any(record.get("deadline_fired") is True for record in accounted),
+        "supervisor_timeout": any(record.get("supervisor_timeout") is True for record in accounted),
+    }
+
+
+def resource_metrics(path: Path) -> dict[str, list[dict[str, Any]]]:
+    """The report's resource evidence: a summary per phase and thinned readings.
+
+    `resource_summary` has one entry for every phase that ran a supervised
+    command, whatever the number of readings. `resource_usage` keeps at most
+    `MAX_RESOURCE_READINGS` of the raw readings, shared across the phases and
+    always including each phase's peak-memory reading and any failure.
+    """
+    empty: dict[str, list[dict[str, Any]]] = {"resource_usage": [], "resource_summary": []}
+    if not path.is_file() or path.is_symlink():
+        return empty
+    records: list[dict[str, Any]] = []
+    with path.open("rb") as handle:
+        remaining = MAX_RESOURCE_METRICS_BYTES
+        while remaining > 0:
+            line = handle.readline(min(remaining, MAX_RESOURCE_LINE_BYTES + 1))
+            if not line:
+                break
+            remaining -= len(line)
+            if len(line) > MAX_RESOURCE_LINE_BYTES:
+                # Skip the rest of an oversized line rather than parse a fragment.
+                while line and not line.endswith(b"\n") and remaining > 0:
+                    line = handle.readline(min(remaining, MAX_RESOURCE_LINE_BYTES))
+                    remaining -= len(line)
+                continue
+            try:
+                value = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(value, dict) and isinstance(value.get("phase"), str):
+                records.append(value)
+    phases: dict[str, list[int]] = {}
+    for index, record in enumerate(records):
+        phase = record["phase"].removesuffix(":cgroup")
+        if phase in phases or len(phases) < MAX_RESOURCE_PHASES:
+            phases.setdefault(phase, []).append(index)
+    groups = list(phases.values())
+    quotas = _phase_quotas([len(group) for group in groups], MAX_RESOURCE_READINGS)
+    kept = [_thin_phase(records, group, quota) for group, quota in zip(groups, quotas, strict=True)]
+    return {
+        "resource_usage": [records[index] for index in sorted(index for group in kept for index in group)],
+        "resource_summary": [
+            _phase_summary(phase, [records[index] for index in group], len(chosen))
+            for (phase, group), chosen in zip(phases.items(), kept, strict=True)
+        ],
+    }
 
 
 def isolated_python(python: Path | str, *arguments: str) -> list[str]:
@@ -6547,7 +6684,7 @@ def execute(args: argparse.Namespace) -> int:
     def guarded_write() -> None:
         global _RESOURCE_PHASE
         _RESOURCE_PHASE = str(report.get("stage") or "verification")
-        report["resource_usage"] = resource_metrics(metrics_path)
+        report.update(resource_metrics(metrics_path))
         if tools:
             try:
                 verify_tool_snapshot(tools)
