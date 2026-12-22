@@ -108,7 +108,8 @@ ps_job_props() {
     -p "PrivateTmp=yes" -p "TemporaryFileSystem=/run/lock:mode=1777"
     -p "InaccessiblePaths=/srv $PS_STATE /var/lib/palomar-runner -/etc/rh-buildq -/etc/rh-runner -/var/lib/rh-runner -/opt/rh-buildq -/opt/rh-runner -/var/lib/lean-eval-runner -/opt/lean-eval-runner -/var/lib/grh-yield -/root -/var/backups -/var/lib/private -/var/lib/cloud -/var/lib/amazon -/var/snap -/snap -/run/snapd.socket -/run/snapd-snap.socket -/run/lxd-installer.socket -/run/acpid.socket"
     -p "PrivateDevices=yes" -p "PrivateIPC=yes"
-    -p "ProtectKernelModules=yes" -p "ProtectClock=yes" -p "ProtectControlGroups=yes"
+    # Not ProtectControlGroups: the verifier's supervisor writes to its delegated cgroup.
+    -p "ProtectKernelModules=yes" -p "ProtectClock=yes"
     -p "NoNewPrivileges=yes" -p "RestrictSUIDSGID=yes" -p "LockPersonality=yes" -p "RestrictRealtime=yes"
     -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"
     -p "IPAddressDeny=$PS_DENY_NETS" -p "IPAddressAllow=$PS_ALLOW_NETS"
