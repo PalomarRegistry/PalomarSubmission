@@ -2351,6 +2351,7 @@ def allowed_roots() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         official_ref = root.get("official_ref")
         accepted_revisions = root.get("accepted_revisions", [])
         include_semver_release_tags = root.get("include_semver_release_tags", False)
+        accepted_tag_patterns = root.get("accepted_tag_patterns", [])
         trust_level = root.get("trust_level")
         repository_aliases = root.get("repository_aliases", [])
         if (
@@ -2366,6 +2367,13 @@ def allowed_roots() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
             )
             or len(set(accepted_revisions)) != len(accepted_revisions)
             or type(include_semver_release_tags) is not bool
+            or not valid_tag_patterns(accepted_tag_patterns)
+            # A tag-restricted root is exactly its tagged commits: no ancestry
+            # fallback, release-tag widening or historical exception applies.
+            or (
+                bool(accepted_tag_patterns)
+                and (accepted_revisions or include_semver_release_tags)
+            )
             or trust_level not in {"high", "qualified"}
             or root.get("include_pinned_manifest_closure") is not True
             or not isinstance(repository_aliases, list)
@@ -2380,6 +2388,81 @@ def allowed_roots() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
                 raise VerificationError(f"duplicate repository alias in allowlist: {alias}")
             aliases[normalized] = root
     return roots, aliases
+
+
+def valid_tag_patterns(patterns: object) -> bool:
+    """Accept a duplicate-free list of anchored, compilable tag-name regexes."""
+    if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
+        return False
+    if len(set(patterns)) != len(patterns):
+        return False
+    for pattern in patterns:
+        if not pattern.startswith("^") or not pattern.endswith("$"):
+            return False
+        try:
+            re.compile(pattern, re.ASCII)
+        except re.error:
+            return False
+    return True
+
+
+def tag_recency_key(name: str) -> tuple[int, ...]:
+    """Order tags of one family newest last: v4.38.0-rc2 < v4.38.0 < v4.38.0+patch1."""
+    match = re.fullmatch(
+        r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc([0-9]+))?(?:\+patch([0-9]+))?", name
+    )
+    if match:
+        major, minor, patch, rc, patch_release = match.groups()
+        return (
+            0,
+            int(major),
+            int(minor),
+            int(patch),
+            int(rc) if rc is not None else sys.maxsize,
+            int(patch_release or 0),
+        )
+    return (1, *(int(number) for number in re.findall(r"[0-9]+", name)))
+
+
+def verify_tagged_revision(
+    git: list[str],
+    *,
+    repository: str,
+    revision: str,
+    accepted_tag_patterns: list[str],
+    git_env: dict[str, str],
+) -> None:
+    """Require a canonical tag matching an accepted pattern to name exactly this commit."""
+    patterns = [re.compile(pattern, re.ASCII) for pattern in accepted_tag_patterns]
+    targets = remote_tag_targets(
+        git,
+        env=git_env,
+        remote="palomar-official",
+        remote_url=f"https://github.com/{repository}",
+    )
+    accepted = {
+        name: target
+        for name, target in targets.items()
+        if any(pattern.fullmatch(name) for pattern in patterns)
+    }
+    if revision in accepted.values():
+        return
+    newest: list[str] = []
+    for pattern in patterns:
+        family = [name for name in accepted if pattern.fullmatch(name)]
+        if family and (latest := max(family, key=tag_recency_key)) not in newest:
+            newest.append(latest)
+    suggestion = (
+        f"The newest accepted tags are {' and '.join(newest)}."
+        if newest
+        else "The canonical repository currently has no accepted tag."
+    )
+    raise VerificationError(
+        f"{repository} revision {revision} is not named by an accepted tag in the canonical "
+        f"repository. Palomar accepts {repository} only at a commit named exactly by a tag "
+        f"matching {' or '.join(accepted_tag_patterns)}; being in the repository's history "
+        f"is not enough. {suggestion}"
+    )
 
 
 def canonical_repository(repository: str, aliases: dict[str, dict[str, Any]]) -> str:
@@ -2407,9 +2490,14 @@ def verify_official_revision(
     accepted_revisions: list[str] | None = None,
     git_env: dict[str, str],
     include_semver_release_tags: bool = False,
+    accepted_tag_patterns: list[str] | None = None,
 ) -> None:
-    """Require a package commit to occur in the canonical repository's official history."""
-    if revision in (accepted_revisions or []):
+    """Require a package commit to occur in the canonical repository's official history.
+
+    A root with ``accepted_tag_patterns`` instead accepts only a commit that a
+    canonical tag matching one of those patterns names exactly.
+    """
+    if not accepted_tag_patterns and revision in (accepted_revisions or []):
         return
     fetched_ref = "refs/remotes/palomar-official/head"
     git = [
@@ -2423,6 +2511,15 @@ def verify_official_revision(
         str(package_dir),
     ]
     run([*git, "remote", "add", "palomar-official", f"https://github.com/{repository}"], env=git_env)
+    if accepted_tag_patterns:
+        verify_tagged_revision(
+            git,
+            repository=repository,
+            revision=revision,
+            accepted_tag_patterns=accepted_tag_patterns,
+            git_env=git_env,
+        )
+        return
     git_fetch(
         [
             *git,
@@ -2507,6 +2604,7 @@ def package_allowlist(
                 include_semver_release_tags=bool(
                     root.get("include_semver_release_tags", False)
                 ),
+                accepted_tag_patterns=list(root.get("accepted_tag_patterns", [])),
             )
             nested = manifest_packages(package_dir)
             closure = {root_package["name"]}
@@ -4233,6 +4331,23 @@ def revision_release_tags(
     building them (ProofWidgets' widget bundle needs npm) can only be fetched
     when the tag naming its pinned revision exists in the local checkout.
     """
+    return sorted(
+        name
+        for name, target in remote_tag_targets(
+            git, env=env, remote=remote, remote_url=remote_url
+        ).items()
+        if target == revision
+    )
+
+
+def remote_tag_targets(
+    git: list[str],
+    *,
+    env: dict[str, str],
+    remote: str = "origin",
+    remote_url: str | None = None,
+) -> dict[str, str]:
+    """Map each of the remote's well-formed tag names to the commit it names."""
     listing = git_fetch(
         [*git, "ls-remote", "--tags", remote],
         remote=remote_url or remote,
@@ -4254,15 +4369,14 @@ def revision_release_tags(
             direct[name] = parts[0]
     # An annotated tag names its commit through the peeled ref; a lightweight
     # tag points at the commit directly.
-    return sorted(
-        name
+    return {
+        name: peeled.get(name, target)
         for name, target in direct.items()
-        if peeled.get(name, target) == revision
-        and TAG_NAME_RE.fullmatch(name)
+        if TAG_NAME_RE.fullmatch(name)
         and ".." not in name
         and "//" not in name
         and not name.endswith(("/", ".lock"))
-    )
+    }
 
 
 def materialize_packages(

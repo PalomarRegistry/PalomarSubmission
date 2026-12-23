@@ -279,13 +279,22 @@ an official patch release can add a toolchain-bump commit to the previous
 release while `master` has already advanced on the next release line. Arbitrary,
 nightly, and repository-local tags do not broaden the trusted history.
 
-Tau Ceti revisions on canonical `TauCetiProject/TauCeti` `main` are supported,
-subject to the submission toolchain minimum and exact pinned manifest closure.
-The `accepted_revisions` list adds historical exceptions to the canonical
-ancestry rule; it does not restrict Tau Ceti to those revisions. In particular,
-the old Lean 4.31 revision in that list is retained for historical provenance,
-not recommended for new submissions. Pin a full canonical commit with a
-supported toolchain and preserve that commit's complete dependency closure.
+A root may instead list `accepted_tag_patterns`. Its revision must then be the
+commit named exactly by a tag in the canonical repository whose name matches one
+of those anchored patterns, and branch ancestry is not consulted. Such a root
+takes no `accepted_revisions` exceptions and no `include_semver_release_tags`.
+
+Tau Ceti is restricted this way. A Challenge may import Tau Ceti only at a
+commit named by a canonical `TauCetiProject/TauCeti` tag matching
+`^v4\.\d+\.\d+(-rc\d+)?(\+patch\d+)?$` (toolchain releases and release
+candidates, optionally `+patchN`) or `^main-\d{4}-\d{2}-\d{2}$` (dated
+nightlies). Being an ancestor of `main` is not enough, and the former
+exception for the Lean 4.31 revision
+`221bb56a017bb794421eac4fa543d7a5e85add75` no longer applies. The rule is
+checked when a submission is verified or retried, so already registered entries
+are unaffected. Pin the full commit a tag names, with a supported toolchain,
+and preserve that commit's complete dependency closure. The refusal names the
+newest accepted tags.
 
 Independent kernel replay is a registry invariant, not a submitter option.
 The optional `enable_nanoda` field in a submitted `comparator.json` is retained
