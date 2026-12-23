@@ -1333,10 +1333,15 @@ class VerifySubmissionTests(unittest.TestCase):
             root for root in roots if root["repository"] == "leanprover-community/mathlib4"
         )
         self.assertIs(mathlib["include_semver_release_tags"], True)
+        self.assertNotIn("accepted_tag_patterns", mathlib)
         self.assertEqual(
-            tauceti["accepted_revisions"],
-            ["221bb56a017bb794421eac4fa543d7a5e85add75"],
+            tauceti["accepted_tag_patterns"],
+            [
+                r"^v4\.\d+\.\d+(-rc\d+)?(\+patch\d+)?$",
+                r"^main-\d{4}-\d{2}-\d{2}$",
+            ],
         )
+        self.assertNotIn("accepted_revisions", tauceti)
         self.assertNotIn("include_semver_release_tags", tauceti)
         cslib = next(
             root for root in roots if root["repository"] == "leanprover/cslib"
@@ -1346,6 +1351,7 @@ class VerifySubmissionTests(unittest.TestCase):
         self.assertEqual(cslib["trust_level"], "qualified")
         self.assertNotIn("accepted_revisions", cslib)
         self.assertNotIn("include_semver_release_tags", cslib)
+        self.assertNotIn("accepted_tag_patterns", cslib)
         self.assertEqual(
             canonical_repository("LeanProver/CSLib", aliases),
             "leanprover/cslib",
@@ -4503,39 +4509,110 @@ review:
             )
         run_mock.assert_not_called()
 
-    def test_tauceti_revisions_outside_legacy_exceptions_use_canonical_ancestry(self):
+    TAUCETI_TAGS = (
+        "{a}\trefs/tags/v4.36.0-rc1\n"
+        "{a}\trefs/tags/v4.36.0-rc1^{{}}\n"
+        "{b}\trefs/tags/v4.38.0\n"
+        "{b}\trefs/tags/v4.38.0^{{}}\n"
+        "{c}\trefs/tags/v4.38.0-rc2\n"
+        "{c}\trefs/tags/v4.38.0-rc2^{{}}\n"
+        "{d}\trefs/tags/v4.35.0+patch1\n"
+        "{e}\trefs/tags/main-2026-12-21\n"
+        "{e}\trefs/tags/main-2026-12-21^{{}}\n"
+        "{f}\trefs/tags/main-2026-12-09\n"
+        "{f}\trefs/tags/main-2026-12-09^{{}}\n"
+        "{g}\trefs/tags/v4.39.0-nightly\n"
+        "{h}\trefs/tags/nightly-2026-12-22\n"
+        "{i}\trefs/tags/main-2026-12-22-hotfix\n"
+        "{j}\trefs/tags/release/v4.40.0\n"
+    )
+    TAUCETI_COMMITS = {key: str(index) * 40 for index, key in enumerate("abcdefghij")}
+
+    def verify_tauceti(self, revision, *, tags=None):
         root = next(root for root in allowed_roots()[0]
                     if root["repository"] == "TauCetiProject/TauCeti")
-        # Canonical main on Lean 4.36.0-rc1, independently of the old 4.31 exception.
-        revision = "03ee6acb433d9f9dcdf69dfe45f299b2bd9d3404"
-        self.assertNotIn(revision, root["accepted_revisions"])
-        for ancestry_status in (0, 1):
-            with self.subTest(ancestry_status=ancestry_status), mock.patch(
-                "scripts.verify_submission.run",
-                side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=0),
-                             mock.Mock(returncode=ancestry_status)],
-            ) as run_mock:
-                def verify():
-                    verify_official_revision(
-                        Path("/source/.lake/packages/TauCeti"),
-                        repository=root["repository"],
-                        revision=revision,
-                        official_ref=root["official_ref"],
-                        accepted_revisions=root["accepted_revisions"],
-                        git_env={"PATH": "/usr/bin"},
-                    )
+        listing = (tags if tags is not None else self.TAUCETI_TAGS).format(
+            **self.TAUCETI_COMMITS
+        )
+        with mock.patch(
+            "scripts.verify_submission.run",
+            side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=0, stdout=listing)],
+        ) as run_mock:
+            verify_official_revision(
+                Path("/source/.lake/packages/TauCeti"),
+                repository=root["repository"],
+                revision=revision,
+                official_ref=root["official_ref"],
+                accepted_revisions=list(root.get("accepted_revisions", [])),
+                git_env={"PATH": "/usr/bin"},
+                accepted_tag_patterns=root["accepted_tag_patterns"],
+            )
+        return run_mock
 
-                if ancestry_status == 0:
-                    verify()
-                else:
-                    with self.assertRaisesRegex(VerificationError, "not an ancestor"):
-                        verify()
+    def test_tauceti_revision_named_by_an_accepted_tag_is_accepted(self):
+        for key in "abcdef":
+            with self.subTest(key=key):
+                run_mock = self.verify_tauceti(self.TAUCETI_COMMITS[key])
+                self.assertEqual(run_mock.call_count, 2)
                 self.assertIn("https://github.com/TauCetiProject/TauCeti",
                               run_mock.call_args_list[0].args[0])
-                self.assertIn("+refs/heads/main:refs/remotes/palomar-official/head",
-                              run_mock.call_args_list[1].args[0])
-                self.assertEqual(run_mock.call_args_list[2].args[0][-2:],
-                                 [revision, "refs/remotes/palomar-official/head"])
+                tag_command = run_mock.call_args_list[1].args[0]
+                self.assertIn("ls-remote", tag_command)
+                self.assertIn("palomar-official", tag_command)
+                # Ancestry is never consulted for a tag-restricted root.
+                for call in run_mock.call_args_list:
+                    self.assertNotIn("merge-base", call.args[0])
+                    self.assertNotIn("fetch", call.args[0])
+
+    def test_tauceti_revision_without_an_accepted_tag_is_refused(self):
+        legacy = "221bb56a017bb794421eac4fa543d7a5e85add75"
+        for revision in [*(self.TAUCETI_COMMITS[key] for key in "ghij"), legacy, "f" * 40]:
+            with self.subTest(revision=revision), self.assertRaises(VerificationError) as caught:
+                self.verify_tauceti(revision)
+            message = str(caught.exception)
+            self.assertIn(
+                f"TauCetiProject/TauCeti revision {revision} is not named by an accepted tag "
+                "in the canonical repository",
+                message,
+            )
+            self.assertIn("being in the repository's history is not enough", message)
+            self.assertIn(
+                "The newest accepted tags are v4.38.0 and main-2026-12-21.", message
+            )
+
+    def test_tauceti_refusal_reports_when_no_accepted_tag_exists(self):
+        with self.assertRaisesRegex(VerificationError, "currently has no accepted tag"):
+            self.verify_tauceti("1" * 40, tags="{a}\trefs/tags/nightly-2026-12-22\n")
+
+    def test_tag_recency_orders_release_candidates_before_releases_and_patches(self):
+        names = ["v4.38.0", "v4.38.0+patch1", "v4.9.0", "v4.38.0-rc10", "v4.38.0-rc2"]
+        self.assertEqual(
+            sorted(names, key=verifier.tag_recency_key),
+            ["v4.9.0", "v4.38.0-rc2", "v4.38.0-rc10", "v4.38.0", "v4.38.0+patch1"],
+        )
+
+    def test_tag_restricted_root_configuration_is_validated(self):
+        base = json.loads((verifier.ROOT / "allowed-challenge-repositories.json").read_text())
+        variants = {
+            "unanchored": {"accepted_tag_patterns": ["v4.*"]},
+            "invalid regex": {"accepted_tag_patterns": ["^v4($"]},
+            "not a list": {"accepted_tag_patterns": "^v4$"},
+            "duplicate": {"accepted_tag_patterns": ["^a$", "^a$"]},
+            "with exception": {"accepted_revisions": ["2" * 40]},
+            "with release tags": {"include_semver_release_tags": True},
+        }
+        for label, change in variants.items():
+            config = json.loads(json.dumps(base))
+            tauceti = next(root for root in config["roots"]
+                           if root["repository"] == "TauCetiProject/TauCeti")
+            tauceti.update(change)
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "allowed-challenge-repositories.json").write_text(json.dumps(config))
+                with mock.patch.object(verifier, "ROOT", root), self.assertRaisesRegex(
+                    VerificationError, "invalid allowlisted root configuration"
+                ):
+                    allowed_roots()
 
     def test_canonical_semver_release_tag_accepts_a_diverged_revision(self):
         revision = "3" * 40

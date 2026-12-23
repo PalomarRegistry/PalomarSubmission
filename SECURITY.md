@@ -112,10 +112,13 @@ not this credential-free verification workflow.
   repositories containing submodules are rejected; an inert dependency
   submodule gitlink is allowed only because the verifier never initializes or
   reads it and the native fork preserves the exact ordinary Git object.
-- An allowlisted Mathlib, Tau Ceti, or CSLib revision is trusted only if Git
+- An allowlisted Mathlib or CSLib revision is trusted only if Git
   proves that it is an ancestor of the configured branch in the canonical repository.
   A compatibility exception may name an exact historical commit explicitly;
-  it does not make adjacent history trusted. Known repository moves are handled
+  it does not make adjacent history trusted. A Tau Ceti revision is trusted
+  only if a canonical tag whose name matches the root's accepted tag patterns
+  (toolchain release tags and dated `main-YYYY-MM-DD` nightlies) names exactly
+  that commit; ancestry and historical exceptions do not apply to it. Known repository moves are handled
   as explicit aliases, not as arbitrary URL equivalence.
 - The allowlisted root's own `lake-manifest.json` is authoritative for its
   pinned dependency closure. Every package name, canonical repository, and

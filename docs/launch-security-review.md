@@ -40,8 +40,9 @@ artifact as hostile. Its security-relevant sequence is:
    Git transport, or ambient Git config.
 2. Delete submitted Lake state and independently materialize every full manifest
    revision without running `lake update` or post-update hooks.
-3. Verify canonical Mathlib/Tau Ceti ancestry (or an exact, reviewed legacy
-   commit) and the root's exact pinned manifest closure.
+3. Verify canonical Mathlib/CSLib ancestry (or an exact, reviewed legacy
+   commit), that a canonical accepted Tau Ceti tag names the Tau Ceti commit,
+   and the root's exact pinned manifest closure.
 4. Fetch and replay Mathlib's trusted cache from the official Mathlib
    workspace, then freeze the high-trust closure. Recreate every root-owned Lake
    tree before building a qualified root, without granting it write access to
@@ -263,9 +264,10 @@ remains append-only for existing versioned record paths.
 - The committed-artifact suffix scan is a compatibility rejection, not a
   complete classifier. Statement integrity rests on canonical compilation and
   frozen trusted output, not filename recognition.
-- Canonical allowlisted repository governance and the exact legacy Tau Ceti pin
-  are part of the trusted computing base. Adding a root, alias, official ref, or
-  legacy commit requires review and a cold compatibility run.
+- Canonical allowlisted repository governance, including who may create Tau
+  Ceti tags matching its accepted patterns, is part of the trusted computing
+  base. Adding a root, alias, official ref, accepted tag pattern, or legacy
+  commit requires review and a cold compatibility run.
 - A project Palomar has already accepted is not thereby an allowed Challenge
   input. The allowlisted roots are the only statement dependencies, and a
   recursively reached source outside them remains forbidden.
