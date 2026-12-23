@@ -2323,7 +2323,7 @@ def discover_mathlib_cache_hashes(
     cache_env["MATHLIB_CACHE_DIR"] = str(cache_dir.resolve())
     cache_env["MATHLIB_CACHE_GET_URL"] = f"file://{empty_cache.resolve()}"
     proc = sandboxed_run(
-        [str(lake), "exe", "cache", "get-"],
+        [str(lake), "exe", "mathlib/cache", "get-"],
         cwd=workspace,
         environment=cache_env,
         writable_directories=writable_directories,
@@ -3009,7 +3009,7 @@ def hydrate_mathlib_cache(
     cache_env["MATHLIB_CACHE_DIR"] = str(cache_dir.resolve())
     if downloaded:
         sandboxed_run(
-            [str(lake), "exe", "cache", "unpack"],
+            [str(lake), "exe", "mathlib/cache", "unpack"],
             cwd=workspace,
             environment=cache_env,
             writable_directories=writable_directories,
