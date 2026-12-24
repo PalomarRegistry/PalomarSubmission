@@ -1318,6 +1318,39 @@ class RendererDependencyConflict(VerificationError):
         )
 
 
+def direct_source_packages(packages: list[Any]) -> set[str]:
+    """Name the submitted packages the render workspace requires directly.
+
+    These are normally the manifest's non-inherited entries. A manifest copied
+    from a dependency can mark every entry inherited although the submitted
+    lakefile requires some of them, and Lake still builds it from the
+    lakefile. The renderer replaces that lakefile, so it would then require
+    nothing but Verso and lose Mathlib. In that case treat the allowlisted
+    Challenge roots present in the manifest as direct, since those are the
+    only packages a Challenge may import from.
+    """
+    direct = {
+        lake_package_name(package.get("name"))
+        for package in packages
+        if isinstance(package, dict) and not bool(package.get("inherited"))
+    }
+    if direct:
+        return {name for name in direct if name is not None}
+    _roots, aliases = allowed_roots()
+    result: set[str] = set()
+    for package in packages:
+        if not isinstance(package, dict):
+            continue
+        try:
+            kind, repository, _revision = manifest_package_key(package, contained_paths=True)
+        except VerificationError:
+            continue
+        name = lake_package_name(package.get("name"))
+        if kind == "git" and aliases.get(repository) is not None and name is not None:
+            result.add(name)
+    return result
+
+
 def challenge_only_manifest(
     source_manifest: dict[str, Any], work: Path,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
@@ -1423,9 +1456,12 @@ def merge_renderer_manifest(
         if previous is None:
             merged[name] = candidate
 
+    direct_names = direct_source_packages(source_packages)
     for package in source_packages:
         add(
-            package, inherited=bool(package.get("inherited")),
+            package,
+            inherited=lake_package_name(package.get("name") if isinstance(package, dict) else None)
+            not in direct_names,
             contained_paths=source_project is not None and source_repository is not None,
         )
     for package in verso_packages:
@@ -1469,10 +1505,13 @@ def trusted_lakefile(
     packages = source_manifest.get("packages")
     if not isinstance(packages, list):
         raise VerificationError("submitted Lake manifest packages must be an array")
+    direct_names = direct_source_packages(packages)
     direct = [
         package
         for package in packages
-        if not bool(package.get("inherited")) and lake_package_name(package.get("name")) != "verso"
+        if isinstance(package, dict)
+        and lake_package_name(package.get("name")) in direct_names
+        and lake_package_name(package.get("name")) != "verso"
     ]
     lines = ['name = "PalomarChallengeRender"', 'defaultTargets = ["Challenge"]', ""]
     seen: set[str] = set()
