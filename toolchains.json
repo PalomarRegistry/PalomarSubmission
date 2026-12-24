@@ -1,4 +1,10 @@
 {
-  "schema_version": 2,
-  "minimum": "v4.35.0-rc2"
+  "schema_version": 3,
+  "minimum": "v4.35.0-rc2",
+  "excluded": {
+    "v4.38.0-rc1": {
+      "reason": "its `lake comparator` passes `--cap-drop ALL` to bwrap as one argument, so the comparator sandbox cannot start",
+      "next_action": "Lean v4.38.0-rc1's `lake comparator` cannot start its sandbox (a bug fixed in v4.38.0-rc2). Update lean-toolchain to v4.38.0-rc2 or later and submit again."
+    }
+  }
 }

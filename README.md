@@ -9,7 +9,7 @@ two most recent stable Lean releases, the most recent release candidate (unless 
 stable release is as new), and the Lean versions of Mathlib master and Tau Ceti
 main. The window decides which fixes are guaranteed, not which versions are
 accepted: verification accepts any toolchain from the minimum in
-`toolchains.json` up, as before.
+`toolchains.json` up, except the releases that file excludes, as before.
 
 - A Lean version with an entry in `verso-toolchains.json` renders with its pinned
   commit on a `palomar/<tag>` branch of
@@ -473,7 +473,13 @@ the submitted result.
 
 The prototype accepts public GitHub repositories and any released or RC Lean
 toolchain at or above the minimum recorded in
-[`toolchains.json`](toolchains.json). There is no list of accepted versions:
+[`toolchains.json`](toolchains.json), except the individual releases listed
+under its `excluded` key. A release is excluded only when its own tools cannot
+verify anything, so that the submission stops at the toolchain check with a
+submitter-owned `toolchain.excluded` diagnostic instead of failing in a later
+stage Palomar owns. Lean `v4.38.0-rc1` is excluded because its `lake comparator`
+passes `--cap-drop ALL` to bwrap as one argument and so never starts its
+sandbox; `v4.38.0-rc2` fixed this. There is no list of accepted versions:
 tooling revisions are derived from release tags, which is what a table of them
 kept getting wrong. Everything that judges a submission ships in the submitted
 toolchain itself, so verification records the lean4 commit its release tag
@@ -481,7 +487,8 @@ names together with the digests of the installed binaries. Rendering selects
 the Verso for the toolchain from `verso-toolchains.json`, or else the exact
 upstream Verso release tag (see above); the resolved Verso commit is recorded in
 the render report. The file is deliberately a closed record containing only
-its schema version and the minimum Lean release; it does not claim to configure
+its schema version, the minimum Lean release and the excluded releases, each
+with the reason and the next action the submitter is shown; it does not claim to configure
 tooling repositories that the verifier does not read from it.
 
 ## Licensing

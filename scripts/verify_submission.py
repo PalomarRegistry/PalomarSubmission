@@ -216,35 +216,55 @@ def toolchain_release_tag(toolchain: str) -> str:
 
 
 def supported_toolchain(toolchain: str) -> str:
-    """Refuse a toolchain below the floor Palomar's tooling supports."""
+    """Refuse a toolchain below the floor, or one Palomar's tooling cannot run.
+
+    `excluded` names individual releases at or above the floor whose own tools
+    cannot verify anything, such as a `lake comparator` that never starts. Each
+    entry says why and what the submitter should change, so the submission
+    stops at the toolchain check instead of in a later, Palomar-owned stage.
+    """
     settings = json.loads((ROOT / "toolchains.json").read_text(encoding="utf-8"))
-    if not isinstance(settings, dict) or set(settings) != {"schema_version", "minimum"}:
-        raise VerificationError(
-            "toolchains.json must contain exactly schema_version and minimum",
+
+    def invalid(message: str) -> VerificationError:
+        return VerificationError(
+            message,
             code="palomar.toolchain_policy_invalid",
             owner="palomar",
             next_action="Do not change the repository; Palomar must repair its toolchain policy.",
         )
-    if type(settings["schema_version"]) is not int or settings["schema_version"] != 2:
-        raise VerificationError(
-            "toolchains.json does not use schema version 2",
-            code="palomar.toolchain_policy_invalid",
-            owner="palomar",
-            next_action="Do not change the repository; Palomar must repair its toolchain policy.",
-        )
+
+    if not isinstance(settings, dict) or set(settings) != {"schema_version", "minimum", "excluded"}:
+        raise invalid("toolchains.json must contain exactly schema_version, minimum and excluded")
+    if type(settings["schema_version"]) is not int or settings["schema_version"] != 3:
+        raise invalid("toolchains.json does not use schema version 3")
     minimum = settings.get("minimum")
     if not isinstance(minimum, str) or not VERSION_RE.fullmatch(minimum):
-        raise VerificationError(
-            "toolchains.json does not record a valid minimum",
-            code="palomar.toolchain_policy_invalid",
-            owner="palomar",
-            next_action="Do not change the repository; Palomar must repair its toolchain policy.",
+        raise invalid("toolchains.json does not record a valid minimum")
+    excluded = settings["excluded"]
+    if not isinstance(excluded, dict) or not all(
+        isinstance(version, str)
+        and VERSION_RE.fullmatch(version)
+        and isinstance(entry, dict)
+        and set(entry) == {"reason", "next_action"}
+        and all(isinstance(text, str) and text.strip() for text in entry.values())
+        for version, entry in excluded.items()
+    ):
+        raise invalid(
+            "toolchains.json excluded must map Lean versions to a reason and a next_action"
         )
-    if parse_lean_version(toolchain, TOOLCHAIN_RE) < parse_lean_version(minimum, VERSION_RE):
+    version = parse_lean_version(toolchain, TOOLCHAIN_RE)
+    if version < parse_lean_version(minimum, VERSION_RE):
         raise VerificationError(
             f"Lean toolchain {toolchain} is older than the minimum Palomar supports ({minimum})",
             code="toolchain.unsupported",
         )
+    for excluded_version, entry in excluded.items():
+        if version == parse_lean_version(excluded_version, VERSION_RE):
+            raise VerificationError(
+                f"Lean toolchain {toolchain} is not accepted: {entry['reason']}",
+                code="toolchain.excluded",
+                next_action=entry["next_action"],
+            )
     return toolchain_release_tag(toolchain)
 
 

@@ -1489,36 +1489,93 @@ class VerifySubmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, "must be distinct"):
                 load_comparator_config(path)
 
-    def test_toolchain_policy_has_only_the_consumed_minimum(self):
+    def test_toolchain_policy_is_the_minimum_and_the_exclusions(self):
         settings = json.loads((REPOSITORY_ROOT / "toolchains.json").read_text())
-        self.assertEqual(settings, {"schema_version": 2, "minimum": "v4.35.0-rc2"})
+        self.assertEqual(set(settings), {"schema_version", "minimum", "excluded"})
+        self.assertEqual(settings["schema_version"], 3)
+        self.assertEqual(settings["minimum"], "v4.35.0-rc2")
+        self.assertEqual(set(settings["excluded"]), {"v4.38.0-rc1"})
 
+        valid_entry = {"reason": "it is broken", "next_action": "Use another release."}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             invalid_shapes = (
-                {"schema_version": 2, "minimum": "v4.28.0", "unknown": True},
-                {"minimum": "v4.28.0"},
-                {"schema_version": 2},
+                {"schema_version": 3, "minimum": "v4.28.0", "excluded": {}, "unknown": True},
+                {"schema_version": 3, "minimum": "v4.28.0"},
+                {"minimum": "v4.28.0", "excluded": {}},
+                {"schema_version": 3, "excluded": {}},
             )
             for settings in invalid_shapes:
                 with self.subTest(settings=settings):
                     (root / "toolchains.json").write_text(json.dumps(settings))
                     with mock.patch.object(verifier, "ROOT", root):
                         with self.assertRaisesRegex(
-                            VerificationError, "exactly schema_version and minimum"
+                            VerificationError, "exactly schema_version, minimum and excluded"
                         ):
                             verifier.supported_toolchain("leanprover/lean4:v4.32.0")
 
-            for schema_version in (True, 2.0, 3):
+            for schema_version in (True, 3.0, 2):
                 with self.subTest(schema_version=schema_version):
                     (root / "toolchains.json").write_text(
                         json.dumps(
-                            {"schema_version": schema_version, "minimum": "v4.28.0"}
+                            {"schema_version": schema_version, "minimum": "v4.28.0", "excluded": {}}
                         )
                     )
                     with mock.patch.object(verifier, "ROOT", root):
-                        with self.assertRaisesRegex(VerificationError, "schema version 2"):
+                        with self.assertRaisesRegex(VerificationError, "schema version 3"):
                             verifier.supported_toolchain("leanprover/lean4:v4.32.0")
+
+            for excluded in (
+                [],
+                {"4.30.0": valid_entry},
+                {"v4.30.0": "it is broken"},
+                {"v4.30.0": {"reason": "it is broken"}},
+                {"v4.30.0": {**valid_entry, "extra": "x"}},
+                {"v4.30.0": {**valid_entry, "next_action": " "}},
+            ):
+                with self.subTest(excluded=excluded):
+                    (root / "toolchains.json").write_text(
+                        json.dumps({"schema_version": 3, "minimum": "v4.28.0", "excluded": excluded})
+                    )
+                    with mock.patch.object(verifier, "ROOT", root):
+                        with self.assertRaises(VerificationError) as raised:
+                            verifier.supported_toolchain("leanprover/lean4:v4.32.0")
+                    self.assertEqual(raised.exception.code, "palomar.toolchain_policy_invalid")
+                    self.assertEqual(raised.exception.owner, "palomar")
+
+    def test_an_excluded_toolchain_is_refused_with_its_own_next_action(self):
+        with self.assertRaises(VerificationError) as raised:
+            verifier.supported_toolchain("leanprover/lean4:v4.38.0-rc1\n")
+        error = raised.exception
+        self.assertEqual(error.code, "toolchain.excluded")
+        self.assertEqual(error.owner, "submitter")
+        self.assertFalse(error.retryable)
+        self.assertIn("--cap-drop ALL", str(error))
+        self.assertEqual(
+            error.next_action,
+            "Lean v4.38.0-rc1's `lake comparator` cannot start its sandbox (a bug fixed in "
+            "v4.38.0-rc2). Update lean-toolchain to v4.38.0-rc2 or later and submit again.",
+        )
+        diagnostic = error.diagnostic("toolchain")
+        self.assertEqual(diagnostic["code"], "toolchain.excluded")
+        self.assertEqual(diagnostic["owner"], "submitter")
+        self.assertFalse(diagnostic["retryable"])
+
+        # The neighbouring releases are unaffected.
+        for toolchain in ("leanprover/lean4:v4.38.0-rc2", "leanprover/lean4:v4.38.0"):
+            with self.subTest(toolchain=toolchain):
+                self.assertEqual(
+                    verifier.supported_toolchain(toolchain), toolchain.split(":", 1)[1]
+                )
+
+    def test_an_excluded_toolchain_stops_at_the_toolchain_check(self):
+        with mock.patch(
+            "scripts.verify_submission.resolve_release_commit",
+            side_effect=AssertionError("an excluded release must not be resolved"),
+        ):
+            with self.assertRaises(VerificationError) as raised:
+                verifier.toolchain_commit("leanprover/lean4:v4.38.0-rc1")
+        self.assertEqual(raised.exception.code, "toolchain.excluded")
 
     def test_toolchain_commit_is_the_lean4_release_the_toolchain_names(self):
         with mock.patch(
