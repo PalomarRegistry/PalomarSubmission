@@ -2290,6 +2290,37 @@ end Audit.Task
         self.assertIn('srcDir = "src"', lakefile)
         self.assertIn('roots = ["Audit.Task"]', lakefile)
 
+    def test_all_inherited_manifest_still_requires_its_challenge_roots(self):
+        # A manifest copied from a dependency marks Mathlib inherited although
+        # the submitted lakefile requires it; the render must still require it.
+        mathlib = {
+            "name": "mathlib",
+            "type": "git",
+            "url": "https://github.com/leanprover-community/mathlib4",
+            "rev": "1" * 40,
+            "inherited": True,
+        }
+        transitive = {
+            "name": "transitive",
+            "type": "git",
+            "url": "https://github.com/example/transitive",
+            "rev": "2" * 40,
+            "inherited": True,
+        }
+        manifest = {"packages": [mathlib, transitive]}
+        lakefile = trusted_lakefile(
+            manifest,
+            "3" * 40,
+            challenge_module="Challenge",
+            challenge_source_root=PurePosixPath("."),
+        )
+        self.assertIn('name = "mathlib"', lakefile)
+        self.assertNotIn('name = "transitive"', lakefile)
+        merged = merge_renderer_manifest(manifest, {"packages": []}, "3" * 40)
+        by_name = {package["name"]: package for package in merged["packages"]}
+        self.assertFalse(by_name["mathlib"]["inherited"])
+        self.assertTrue(by_name["transitive"]["inherited"])
+
     def test_lake_escaped_package_names_are_accepted(self):
         escaped = "\u00abmy-package\u00bb"
         source = {
