@@ -2212,6 +2212,153 @@ end Audit.Task
                 with self.subTest(bad=bad), self.assertRaisesRegex(VerificationError, "substitutes"):
                     challenge_only_manifest({"packages": [root, fork, *bad]}, Path(raw))
 
+    @staticmethod
+    def _git_package(name, repository, rev, **extra):
+        return {"name": name, "type": "git", "url": f"https://github.com/{repository}",
+                "rev": rev * 40, "subDir": None, "configFile": "lakefile.toml",
+                "manifestFile": "lake-manifest.json", "inherited": True, **extra}
+
+    def test_untagged_challenge_roots_names_only_tag_refusals(self):
+        from scripts import render_challenge, verify_submission
+
+        mathlib = self._git_package("mathlib", "leanprover-community/mathlib4", "1")
+        tauceti = self._git_package("TauCeti", "FormalFrontier/TauCeti", "7")
+        listing = f"{'8' * 40}\trefs/tags/v4.38.0\n"
+        with mock.patch(
+            "scripts.verify_submission.run",
+            return_value=subprocess.CompletedProcess(["git"], 0, listing, ""),
+        ) as run_mock:
+            self.assertEqual(
+                render_challenge.untagged_challenge_roots([mathlib, tauceti]),
+                frozenset({"TauCeti"}),
+            )
+        # One tag listing of the canonical repository, outside any checkout.
+        (command,), _kwargs = run_mock.call_args
+        self.assertIn("ls-remote", command)
+        self.assertEqual(command[-1], "https://github.com/TauCetiProject/TauCeti")
+        self.assertNotIn("-C", command)
+        with mock.patch(
+            "scripts.verify_submission.run",
+            return_value=subprocess.CompletedProcess(["git"], 0, f"{'7' * 40}\trefs/tags/v4.38.0\n", ""),
+        ):
+            self.assertEqual(render_challenge.untagged_challenge_roots([mathlib, tauceti]), frozenset())
+        with mock.patch("scripts.render_challenge.verify_tagged_revision") as lookup:
+            self.assertEqual(render_challenge.untagged_challenge_roots([mathlib]), frozenset())
+        lookup.assert_not_called()
+        with (
+            mock.patch(
+                "scripts.render_challenge.verify_tagged_revision",
+                side_effect=VerificationError("network", code="provider.github_fetch_failed"),
+            ),
+            self.assertRaises(VerificationError) as caught,
+        ):
+            render_challenge.untagged_challenge_roots([mathlib, tauceti])
+        self.assertEqual(caught.exception.code, "provider.renderer_dependency_lookup_failed")
+        self.assertTrue(caught.exception.retryable)
+        self.assertIsInstance(verify_submission.UntaggedRevision("x"), VerificationError)
+
+    def test_challenge_only_manifest_drops_an_untagged_root_and_its_own_closure(self):
+        mathlib = self._git_package("mathlib", "leanprover-community/mathlib4", "1")
+        batteries = self._git_package("batteries", "leanprover-community/batteries", "2")
+        extra = self._git_package("extra", "example/extra", "3")
+        tauceti = self._git_package("TauCeti", "TauCetiProject/TauCeti", "7")
+        source = {"packages": [tauceti, mathlib, batteries, extra]}
+
+        def canonical_manifest(url, _revision, destination):
+            # Untagged Tau Ceti's own pins are never read.
+            self.assertEqual(url, "https://github.com/leanprover-community/mathlib4")
+            destination.mkdir(parents=True)
+            (destination / "lake-manifest.json").write_text(json.dumps({"packages": [batteries]}))
+
+        with tempfile.TemporaryDirectory() as raw, mock.patch(
+            "scripts.render_challenge.clone_commit", side_effect=canonical_manifest
+        ):
+            reduced, excluded = challenge_only_manifest(
+                source, Path(raw), untagged_roots=frozenset({"TauCeti"})
+            )
+            self.assertEqual(excluded, ("TauCeti", "extra"))
+            self.assertEqual(
+                [package["name"] for package in reduced["packages"]], ["batteries", "mathlib"]
+            )
+
+            def pins_tauceti(_url, _revision, destination):
+                destination.mkdir(parents=True)
+                (destination / "lake-manifest.json").write_text(
+                    json.dumps({"packages": [batteries, tauceti]})
+                )
+
+            with (
+                mock.patch("scripts.render_challenge.clone_commit", side_effect=pins_tauceti),
+                self.assertRaisesRegex(VerificationError, "pins the untagged root 'TauCeti'"),
+            ):
+                challenge_only_manifest(source, Path(raw), untagged_roots=frozenset({"TauCeti"}))
+
+    def test_all_inherited_manifest_does_not_require_an_untagged_root(self):
+        mathlib = self._git_package("mathlib", "leanprover-community/mathlib4", "1")
+        tauceti = self._git_package("TauCeti", "TauCetiProject/TauCeti", "7")
+        manifest = {"packages": [mathlib, tauceti]}
+        untagged = frozenset({"TauCeti"})
+        lakefile = trusted_lakefile(
+            manifest, "3" * 40, challenge_module="Challenge",
+            challenge_source_root=PurePosixPath("."), untagged_roots=untagged,
+        )
+        self.assertIn('name = "mathlib"', lakefile)
+        self.assertNotIn('name = "TauCeti"', lakefile)
+        merged = merge_renderer_manifest(
+            manifest, {"packages": []}, "3" * 40, untagged_roots=untagged
+        )
+        by_name = {package["name"]: package for package in merged["packages"]}
+        self.assertFalse(by_name["mathlib"]["inherited"])
+        self.assertTrue(by_name["TauCeti"]["inherited"])
+        # A tagged Tau Ceti is still a Challenge root there.
+        lakefile = trusted_lakefile(
+            manifest, "3" * 40, challenge_module="Challenge",
+            challenge_source_root=PurePosixPath("."),
+        )
+        self.assertIn('name = "TauCeti"', lakefile)
+
+    def test_workspace_excludes_an_untagged_root_from_the_challenge_libraries(self):
+        from scripts.verify_submission import UntaggedRevision
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source = root / "source"
+            work = root / "work"
+            source.mkdir()
+            work.mkdir()
+            (source / "Challenge.lean").write_bytes(b"accepted Challenge bytes")
+            (source / "Solution.lean").write_bytes(b"accepted Solution bytes")
+            config = {"challenge_module": "Challenge", "solution_module": "Solution",
+                      "theorem_names": ["headline"], "definition_names": [], "permitted_axioms": []}
+            (source / "comparator.json").write_text(json.dumps(config))
+            (source / "lean-toolchain").write_text("leanprover/lean4:v4.35.0-rc2\n")
+            mathlib = self._git_package("mathlib", "leanprover-community/mathlib4", "1")
+            tauceti = self._git_package("TauCeti", "TauCetiProject/TauCeti", "7")
+            (source / "lake-manifest.json").write_text(json.dumps({"packages": [mathlib, tauceti]}))
+
+            def clone(url, _revision, destination):
+                destination.mkdir(parents=True)
+                (destination / "lean-toolchain").write_text("leanprover/lean4:v4.35.0-rc2\n")
+                (destination / "lake-manifest.json").write_text(json.dumps({"packages": []}))
+
+            with (
+                mock.patch("scripts.render_challenge.clone_commit", side_effect=clone),
+                mock.patch(
+                    "scripts.render_challenge.verify_tagged_revision",
+                    side_effect=UntaggedRevision("untagged"),
+                ) as lookup,
+            ):
+                result = prepare_workspace(
+                    source, root / "workspace", "4" * 40, work,
+                    AcceptedRenderPaths("", "Challenge.lean", "Solution.lean", "comparator.json",
+                                        "lakefile.toml", "lean-toolchain"),
+                )
+            lookup.assert_called_once()
+            self.assertEqual(lookup.call_args.kwargs["revision"], "7" * 40)
+            lakefile = (result.project / "lakefile.toml").read_text()
+            self.assertIn('name = "mathlib"', lakefile)
+            self.assertNotIn('name = "TauCeti"', lakefile)
+
     def test_workspace_isolates_conflicting_proof_packages_and_promotes_the_challenge_root(self):
         for has_library in (True, False):
             with self.subTest(has_library=has_library), tempfile.TemporaryDirectory() as raw:

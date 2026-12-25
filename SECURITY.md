@@ -118,8 +118,13 @@ not this credential-free verification workflow.
   it does not make adjacent history trusted. A Tau Ceti revision is trusted
   only if a canonical tag whose name matches the root's accepted tag patterns
   (toolchain release tags and dated `main-YYYY-MM-DD` nightlies) names exactly
-  that commit; ancestry and historical exceptions do not apply to it. Known repository moves are handled
-  as explicit aliases, not as arbitrary URL equivalence.
+  that commit; ancestry and historical exceptions do not apply to it. A Tau
+  Ceti revision without such a tag is not refused outright: it gets no trust,
+  no frozen build output and no authenticated closure, so it can serve only the
+  Solution, and a Challenge that imports one of its modules is refused with
+  the tag message. No other root's closure may trust it back in. Known
+  repository moves are handled as explicit aliases, not as arbitrary URL
+  equivalence.
 - The allowlisted root's own `lake-manifest.json` is authoritative for its
   pinned dependency closure. Every package name, canonical repository, and
   revision in that closure must match the submission's flattened manifest.

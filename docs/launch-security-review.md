@@ -42,7 +42,10 @@ artifact as hostile. Its security-relevant sequence is:
    revision without running `lake update` or post-update hooks.
 3. Verify canonical Mathlib/CSLib ancestry (or an exact, reviewed legacy
    commit), that a canonical accepted Tau Ceti tag names the Tau Ceti commit,
-   and the root's exact pinned manifest closure.
+   and the root's exact pinned manifest closure. A Tau Ceti commit without an
+   accepted tag is instead left untrusted, for the Solution only; a Challenge
+   that directly imports one of its modules is refused with the tag message,
+   and the canonical Challenge compilation could not see it anyway.
 4. Fetch and replay Mathlib's trusted cache from the official Mathlib
    workspace, then freeze the high-trust closure. Recreate every root-owned Lake
    tree before building a qualified root, without granting it write access to

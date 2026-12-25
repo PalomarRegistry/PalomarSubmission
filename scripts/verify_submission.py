@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2444,6 +2444,10 @@ def tag_recency_key(name: str) -> tuple[int, ...]:
     return (1, *(int(number) for number in re.findall(r"[0-9]+", name)))
 
 
+class UntaggedRevision(VerificationError):
+    """A tag-restricted root pinned at a commit no accepted canonical tag names."""
+
+
 def verify_tagged_revision(
     git: list[str],
     *,
@@ -2451,13 +2455,18 @@ def verify_tagged_revision(
     revision: str,
     accepted_tag_patterns: list[str],
     git_env: dict[str, str],
+    remote: str = "palomar-official",
 ) -> None:
-    """Require a canonical tag matching an accepted pattern to name exactly this commit."""
+    """Require a canonical tag matching an accepted pattern to name exactly this commit.
+
+    ``remote`` is a configured remote of ``git``'s repository, or the canonical
+    URL itself when ``git`` runs outside any repository.
+    """
     patterns = [re.compile(pattern, re.ASCII) for pattern in accepted_tag_patterns]
     targets = remote_tag_targets(
         git,
         env=git_env,
-        remote="palomar-official",
+        remote=remote,
         remote_url=f"https://github.com/{repository}",
     )
     accepted = {
@@ -2477,7 +2486,7 @@ def verify_tagged_revision(
         if newest
         else "The canonical repository currently has no accepted tag."
     )
-    raise VerificationError(
+    raise UntaggedRevision(
         f"{repository} revision {revision} is not named by an accepted tag in the canonical "
         f"repository. Palomar accepts {repository} only at a commit named exactly by a tag "
         f"matching {' or '.join(accepted_tag_patterns)}; being in the repository's history "
@@ -2584,8 +2593,17 @@ def package_allowlist(
     *,
     checkout: Path,
     base_env: dict[str, str],
+    untrusted_roots: dict[str, VerificationError] | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Verify roots and their exact official manifest closures, then map trusted package names."""
+    """Verify roots and their exact official manifest closures, then map trusted package names.
+
+    The tag rule of a root with ``accepted_tag_patterns`` binds only Challenge
+    imports. With ``untrusted_roots``, such a root pinned at an untagged commit
+    is not refused here: it gets no trust, its closure is not authenticated
+    through it, and its refusal is recorded under its package name so that a
+    Challenge importing it can be refused with that reason. Without
+    ``untrusted_roots``, or for any other root, the refusal is raised.
+    """
     roots, aliases = allowed_roots()
     by_name: dict[str, dict[str, str]] = {}
     for package in packages:
@@ -2614,18 +2632,27 @@ def package_allowlist(
             )
         for root_package in matching:
             package_dir = package_checkout(source, root_package, checkout=checkout)
-            verify_official_revision(
-                package_dir,
-                repository=display,
-                revision=root_package["revision"],
-                official_ref=str(root["official_ref"]),
-                accepted_revisions=list(root.get("accepted_revisions", [])),
-                git_env=git_env,
-                include_semver_release_tags=bool(
-                    root.get("include_semver_release_tags", False)
-                ),
-                accepted_tag_patterns=list(root.get("accepted_tag_patterns", [])),
-            )
+            accepted_tag_patterns = list(root.get("accepted_tag_patterns", []))
+            try:
+                verify_official_revision(
+                    package_dir,
+                    repository=display,
+                    revision=root_package["revision"],
+                    official_ref=str(root["official_ref"]),
+                    accepted_revisions=list(root.get("accepted_revisions", [])),
+                    git_env=git_env,
+                    include_semver_release_tags=bool(
+                        root.get("include_semver_release_tags", False)
+                    ),
+                    accepted_tag_patterns=accepted_tag_patterns,
+                )
+            except UntaggedRevision as error:
+                if untrusted_roots is None or not accepted_tag_patterns:
+                    raise
+                # An ordinary pinned dependency from here on, usable by the
+                # Solution only.
+                untrusted_roots[root_package["name"]] = error
+                continue
             nested = manifest_packages(package_dir)
             closure = {root_package["name"]}
             for expected in nested:
@@ -2647,7 +2674,51 @@ def package_allowlist(
                 closure.add(name)
             for name in closure:
                 allowed.setdefault(name, (display, level))
+    # Another root's verified closure must not trust an untagged root back in.
+    for name, error in (untrusted_roots or {}).items():
+        if name in allowed:
+            raise error
     return allowed
+
+
+def reject_untrusted_root_imports(
+    source: Path,
+    imports: Iterable[str],
+    packages: list[dict[str, str]],
+    allowlist: dict[str, tuple[str, str]],
+    untrusted_roots: dict[str, VerificationError],
+    *,
+    checkout: Path,
+) -> None:
+    """Refuse a Challenge import from a root ``package_allowlist`` left untrusted.
+
+    The canonical Challenge compilation cannot see such a package and would
+    fail on a missing module, so this repeats the root's own refusal instead.
+    A module that a trusted package also provides resolves there and is not
+    attributed to the untrusted root.
+    """
+    if not untrusted_roots:
+        return
+    by_name = {package["name"]: package for package in packages}
+
+    def provides(name: str, suffix: pathlib.PurePosixPath) -> bool:
+        package_dir = package_checkout(source, by_name[name], checkout=checkout).resolve()
+        path = package_dir.joinpath(*suffix.parts)
+        return (
+            not path.is_symlink()
+            and path.is_file()
+            and path_is_within(path.resolve(), [package_dir])
+        )
+
+    for module in sorted(set(imports)):
+        if not MODULE_RE.fullmatch(module):
+            continue
+        suffix = module_source_suffix(module)
+        if any(provides(name, suffix) for name in allowlist if name in by_name):
+            continue
+        for name in sorted(untrusted_roots):
+            if name in by_name and provides(name, suffix):
+                raise untrusted_roots[name]
 
 
 def package_checkout(source: Path, package: dict[str, str], *, checkout: Path) -> Path:
@@ -3003,7 +3074,9 @@ def build_allowlisted_roots(
             ),
             None,
         )
-        if root_package is None:
+        if root_package is None or root_package["name"] not in allowlist:
+            # Absent, or left untrusted by its tag rule: the candidate build
+            # compiles an untrusted root like any other dependency.
             continue
         root_dir = package_checkout(source, root_package, checkout=checkout)
         closure = {
@@ -7181,8 +7254,14 @@ def execute(args: argparse.Namespace) -> int:
             if shadow is not None:
                 raise module_root_shadowed(module, shadow, role=role)
         reject_lake_module_paths(report)
+        untrusted_roots: dict[str, VerificationError] = {}
         allowlist = package_allowlist(
-            source, packages, checkout=checkout, base_env=env
+            source, packages, checkout=checkout, base_env=env,
+            untrusted_roots=untrusted_roots,
+        )
+        reject_untrusted_root_imports(
+            source, challenge_header.imports, packages, allowlist, untrusted_roots,
+            checkout=checkout,
         )
         report["mathlib_toolchain"] = check_mathlib_toolchain(
             source, packages, checkout=checkout,
