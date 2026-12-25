@@ -67,7 +67,8 @@ STANDARD_AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
 # mandatory second kernel is con-ron, replayed on the same protected export in
 # its own sandbox. When con-ron cannot decide because it reached a time,
 # memory, size, fuel or stack limit, it runs once more with a much larger
-# worker stack and time limit; if it still cannot decide, verification stops
+# worker stack and time limit, and with half the workers when it ran out of
+# memory; if it still cannot decide, verification stops
 # as Palomar's to examine. No other checker decides in its place. NanoDa then
 # runs as an advisory checker. A maintainer-pinned con-ron release may be
 # selected in `checker-revisions.json`.
@@ -87,6 +88,10 @@ CON_RON_REPLAY_SECONDS = 60 * 60
 # when touched, but the workers' stacks together never get more than half of
 # the memory this job may use, so that the export itself still fits.
 CON_RON_RETRY_STACK_BYTES = 4 * 1024 ** 3
+# When the first attempt was killed for running out of memory, the retry runs
+# half as many workers (at least one), because memory grows with the workers.
+# A time limit, a size or fuel limit or a stack overflow keeps the profile's
+# count: fewer workers would only make the retry slower.
 # The non-verdicts a retry with more stack and time may cure. An unsupported
 # feature, or output con-ron does not recognise, is not retried.
 CON_RON_RETRY_REASONS = frozenset({"capacity", "size-limit", "fuel-exhausted", "stack-overflow"})
@@ -6030,9 +6035,20 @@ def con_ron_retry_budget() -> int:
     return max(0, int((remaining - REPORT_RESERVE_SECONDS) // 2))
 
 
-def con_ron_retry_stack_kb() -> int:
-    """Each retry worker's stack: 4 GiB, or less when the job's memory is small."""
-    memory_share = effective_memory_bytes() // (2 * con_ron_jobs())
+def con_ron_retry_jobs(first: dict[str, Any]) -> int:
+    """The retry's workers: half the profile's when the first attempt ran out of memory."""
+    jobs = con_ron_jobs()
+    if first.get("reason") == "capacity" and first.get("resource") == "oom":
+        return max(1, jobs // 2)
+    return jobs
+
+
+def con_ron_retry_stack_kb(jobs: int | None = None) -> int:
+    """Each of `jobs` retry workers' stack: 4 GiB, or less when the job's memory is small.
+
+    `jobs` defaults to the profile's count; the retry passes its own.
+    """
+    memory_share = effective_memory_bytes() // (2 * (jobs or con_ron_jobs()))
     return max(1, min(CON_RON_RETRY_STACK_BYTES, memory_share) // 1024)
 
 
@@ -6048,6 +6064,7 @@ def _replay_executable_paths(binary: Path, lean_prefix: Path) -> list[Path]:
 def replay_checker(
     name: str, *, binary: Path, solution_export: Path, scratch: Path, lean_prefix: Path,
     environment: dict[str, str], tools: dict[Path, str], timeout: int, stack_kb: int | None = None,
+    jobs: int | None = None,
 ) -> dict[str, Any]:
     """Replay the protected export with con-ron in its own sandbox.
 
@@ -6056,12 +6073,15 @@ def replay_checker(
     failure (`declined`), never a verdict; a mandatory phase's resource
     failure must still leave verification inconclusive. `stack_kb` sets the
     worker threads' stack through LEAN_STACK_SIZE_KB; otherwise the checker's
-    default applies.
+    default applies. `jobs` sets the worker count; otherwise the profile's
+    applies. A capacity failure records in `resource` whether the job ran out
+    of memory (`oom`), time (`timeout`) or another resource (`other`).
     """
     from scripts.kernel_outcomes import checker_outcome
 
     scratch.mkdir(parents=True)
-    argv = [str(binary), f"--jobs={con_ron_jobs()}", "--verified", str(solution_export)]
+    jobs = jobs or con_ron_jobs()
+    argv = [str(binary), f"--jobs={jobs}", "--verified", str(solution_export)]
     try:
         remaining = _remaining_seconds()
         if remaining is not None:
@@ -6081,8 +6101,10 @@ def replay_checker(
         result = checker_outcome(name, proc.returncode, proc.stdout, proc.stderr)
     except (subprocess.TimeoutExpired, ResourceExhausted) as error:
         result = {"name": name, "status": "declined", "reason": "capacity",
+                  "resource": error.kind if isinstance(error, ResourceExhausted) else "timeout",
                   "exit_code": None, "detail": str(error)[:2000]}
     result["argv"] = argv[:-1]
+    result["jobs"] = jobs
     result["budget_seconds"] = max(0, timeout)
     if stack_kb is not None:
         result["stack_kb"] = stack_kb
@@ -6101,7 +6123,9 @@ def second_kernel(
 
     Returns the deciding attempt and every attempt made. A rejection is
     final. Only a non-verdict in CON_RON_RETRY_REASONS is retried, and no
-    other checker ever decides in con-ron's place.
+    other checker ever decides in con-ron's place. A retry after running out
+    of memory also halves the workers (con_ron_retry_jobs), and each worker's
+    stack is then shared out among that smaller count.
     """
     first = replay_checker(
         "con-ron", binary=checkers["con-ron"], solution_export=solution_export,
@@ -6111,13 +6135,24 @@ def second_kernel(
     first["attempt"] = 1
     if first["status"] != "declined" or first["reason"] not in CON_RON_RETRY_REASONS:
         return first, [first]
+    jobs = con_ron_retry_jobs(first)
     retry = replay_checker(
         "con-ron", binary=checkers["con-ron"], solution_export=solution_export,
         scratch=scratch / "con-ron-retry", lean_prefix=lean_prefix, environment=environment,
-        tools=tools, timeout=con_ron_retry_budget(), stack_kb=con_ron_retry_stack_kb(),
+        tools=tools, timeout=con_ron_retry_budget(), stack_kb=con_ron_retry_stack_kb(jobs),
+        jobs=jobs,
     )
     retry["attempt"] = 2
     return retry, [first, retry]
+
+
+def con_ron_retry_description(retry: dict[str, Any]) -> str:
+    """How the retry ran, for the submitter-facing summary and warning."""
+    jobs = retry["jobs"]
+    return (
+        f"{jobs} worker{'' if jobs == 1 else 's'}, a {retry['stack_kb'] // 1024} MiB worker stack "
+        f"and a {retry['budget_seconds']} s limit"
+    )
 
 
 def replay_nanoda(
@@ -7580,8 +7615,7 @@ def execute(args: argparse.Namespace) -> int:
         if len(attempts) > 1 and decided["status"] in {"accepted", "rejected"}:
             warning = (
                 f"con-ron could not decide on its first attempt ({first['status']}: {first['reason']}); "
-                f"its retry with a {decided['stack_kb'] // 1024} MiB worker stack and a "
-                f"{decided['budget_seconds']} s limit {decided['status']} the proof."
+                f"its retry with {con_ron_retry_description(decided)} {decided['status']} the proof."
             )
             report["warnings"].append(warning)
             print(f"::warning::{warning} Bounded checker evidence is in kernel_attempts.", flush=True)
@@ -7598,8 +7632,7 @@ def execute(args: argparse.Namespace) -> int:
         if decided["status"] != "accepted":
             summary = (
                 f"con-ron could not decide the proof (first attempt: {first['reason']}; "
-                f"retry with a {decided['stack_kb'] // 1024} MiB worker stack and a "
-                f"{decided['budget_seconds']} s limit: {decided['reason']})"
+                f"retry with {con_ron_retry_description(decided)}: {decided['reason']})"
                 if len(attempts) > 1 else
                 f"con-ron could not decide the proof ({first['status']}: {first['reason']}); "
                 "more stack or time would not change this, so it was not retried"

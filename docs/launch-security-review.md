@@ -75,7 +75,8 @@ artifact as hostile. Its security-relevant sequence is:
    Solution under the submitted Challenge namespace. Require Lean's kernel and
    con-ron as a second kernel to accept the exported proof. When con-ron
    cannot decide because of time, memory, size, fuel or stack limits, run it
-   once more with a larger worker stack and time limit; if it still cannot
+   once more with a larger worker stack and time limit, and with half the
+   workers if it ran out of memory; if it still cannot
    decide, or it declines an unsupported feature, stop for Palomar to examine.
    No other checker decides in its place. Run NanoDa afterwards as an advisory
    check whose capacity failures are reported, not blocking. Record only

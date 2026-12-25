@@ -44,6 +44,16 @@ class ConRonJobsTest(unittest.TestCase):
         self.assertEqual(many, 200 * 1024**3 // 64 // 1024)
         self.assertEqual(few, verifier.CON_RON_RETRY_STACK_BYTES // 1024)
 
+    def test_retry_stack_shares_memory_across_the_retry_workers(self):
+        with mock.patch.object(verifier, "effective_memory_bytes", return_value=200 * 1024**3), \
+             mock.patch.dict(verifier.VERIFICATION_LIMITS, {"con_ron_jobs": 32}):
+            halved = verifier.con_ron_retry_stack_kb(16)
+            self.assertEqual(verifier.con_ron_retry_jobs({"reason": "capacity", "resource": "oom"}), 16)
+            self.assertEqual(verifier.con_ron_retry_jobs({"reason": "capacity", "resource": "timeout"}), 32)
+            self.assertEqual(verifier.con_ron_retry_jobs({"reason": "stack-overflow"}), 32)
+        # 200 GiB / (2 * 16) is 6.25 GiB, so the 4 GiB ceiling applies.
+        self.assertEqual(halved, verifier.CON_RON_RETRY_STACK_BYTES // 1024)
+
 
 if __name__ == "__main__":
     unittest.main()
