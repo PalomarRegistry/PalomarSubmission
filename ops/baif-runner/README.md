@@ -140,6 +140,52 @@ While a job runs, `mint-jit.sh status` shows the slice's current and peak
 memory, and `journalctl -u palomar-runner -u palomar-runner-job` on the host
 shows the loop and runner logs.
 
+## Shared slots for routine verification (trial)
+
+`shared/` runs up to four concurrent jobs of the `palomar-baif-shared-16x32-v1`
+profile, the default Namespace tier's shape on this host: 16 pinned CPUs, a
+32 GiB ceiling (the profile's floor is the 16x32 tier's 28 GiB) and a fresh
+48 GiB disk image per job. The Submission Server routes a capped share of
+routine verification to this label and moves a job that no slot has picked up
+within a few minutes back to `palomar-namespace-16x32-v1`, so the slots never
+have to be up for verification to proceed. Renders inheriting the profile run
+on Namespace (the catalogue's render map), so they never take a slot.
+
+- Each slot is its own user, `palomar-shared-<n>`, with its own home image,
+  user slice (CPUs, memory, no swap, tasks, address filter), user manager,
+  firewall rules, AppArmor profile for its bubblewrap path, spool
+  (`/var/lib/palomar-shared/<n>/spool`) and unit
+  (`palomar-shared-runner@<n>.service`, job unit `palomar-shared-job-<n>`).
+  Slots cannot see each other's files or signal each other's processes.
+- `shared/job-started.sh` admits only `submission.yml`'s `verify` job
+  dispatched on `main`; everything else is refused as on the large runner.
+- While `palomar-runner.service` (the large runner) is active the slots start
+  no runner and stop an idle one, so a 200 GiB job never shares the host with
+  four more; queued routine jobs fall back to Namespace meanwhile.
+- The riemann-hypothesis yield rule (`grh-yield`) matches only the large
+  runner's user and unit, so the slots do not stop that tenant's work. Their
+  CPUs (0 to 63 by default) overlap its pinned runners and Tau Ceti's builds;
+  the kernel shares them by weight.
+- The workstation timer (`workstation/palomar-baif-refill.timer`) runs
+  `mint-jit.sh refill` every minute: it asks the host which running slots have
+  no runner (`shared/ctl need`, no GitHub request) and mints one configuration
+  for each with the operator's `gh` login. The host still holds no GitHub
+  credential.
+
+Setup, once and after changing `shared/`: copy this directory to the host and
+run `bash setup-host.sh`, then `bash shared/setup-shared.sh`, as root. Start
+with `/opt/palomar-runner/shared/ctl start` on the host and enable the timer on
+the workstation; `ctl status` shows each slot. The slot images need
+`4 x 48 GiB` free besides the 200 GiB headroom the loop keeps for the other
+tenants, so check `df -h /` first.
+
+Stop: `/opt/palomar-runner/shared/ctl stop` on the host stops every slot at
+once (a running job is killed) and keeps them stopped across reboots; disable
+the workstation timer; and turn the Server's routing off (see PalomarServer's
+operator notes). Jobs already queued for the label move to Namespace on the
+Server's next reconciliation pass. `mint-jit.sh cleanup` removes the offline
+registrations stopped slots leave behind.
+
 ## Maintenance
 
 The runner is pinned (`VERSION` and `SHA256` in `setup-host.sh`, the same

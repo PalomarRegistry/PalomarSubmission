@@ -211,6 +211,45 @@ class VerificationProfileTests(unittest.TestCase):
         self.assertEqual(values["timeout"], "1440")
         self.assertEqual(values["budget"], "82800")
 
+    def test_baif_shared_profile_matches_the_default_namespace_tier(self):
+        from scripts.verification_profile import require_operator_dispatch
+        identifier = "palomar-baif-shared-16x32-v1"
+        profile = load_profile(identifier)
+        default = load_profile("palomar-namespace-16x32-v1")
+        runner = profile["runner"]
+        self.assertEqual(runner["provider"], "baif-self-hosted")
+        # Its own label: neither the large BAIF profile nor a render takes its runners.
+        self.assertEqual(runner["labels"], [identifier])
+        self.assertEqual(runner["minimum_cpus"], 16)
+        for limit in ("minimum_host_memory_bytes", "job_timeout_minutes", "execution_budget_seconds"):
+            self.assertEqual(profile["limits"][limit], default["limits"][limit], limit)
+        self.assertNotIn("solution_build_threads", profile["limits"])
+        self.assertNotIn("con_ron_jobs", profile["limits"])
+        with tempfile.TemporaryDirectory() as raw, \
+             mock.patch("scripts.verification_profile.platform.machine", return_value="x86_64"), \
+             mock.patch("scripts.verification_profile.effective_cpu_count", return_value=15), \
+             self.assertRaisesRegex(VerificationProfileError, "requires 16"):
+            check_host(profile, Path(raw))
+        with self.assertRaisesRegex(VerificationProfileError, "operator-only"):
+            require_operator_dispatch(profile, {"GITHUB_EVENT_NAME": "pull_request",
+                                                "GITHUB_REPOSITORY": "PalomarRegistry/PalomarSubmission"})
+        dispatch = {"GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "GITHUB_REPOSITORY": "PalomarRegistry/PalomarSubmission"}
+        for render, labels in ((False, [identifier]),
+                               (True, ["nscloud-ubuntu-24.04-amd64-8x16-with-features",
+                                       "namespace-features:container.privileged=true"])):
+            with self.subTest(render=render), tempfile.TemporaryDirectory() as raw:
+                output = Path(raw) / "dispatched"
+                subprocess.run(
+                    [sys.executable, "scripts/verification_profile.py", "--resolve", "--profile", identifier,
+                     *(["--render"] if render else [])],
+                    check=True, env={**os.environ, "GITHUB_OUTPUT": str(output), **dispatch},
+                )
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(json.loads(values["labels"]), labels)
+                self.assertEqual(values["profile"], identifier)
+                self.assertEqual(values["timeout"], "350")
+
     def test_long_profile_budget_raises_the_per_phase_ceiling(self):
         code = (
             "from scripts import verify_submission as v; "
@@ -281,6 +320,30 @@ class VerificationProfileTests(unittest.TestCase):
         self.assertEqual(profile["limits"]["minimum_host_memory_bytes"], 200 * 1024**3)
         self.assertIn("MEMORY_MAX=200G", setup)
 
+    def test_baif_shared_slot_hook_admits_only_verify_dispatches(self):
+        import re
+        hook = Path("ops/baif-runner/shared/job-started.sh").read_text()
+        admitted = set(re.findall(r'"\$workflows/([a-z-]+\.yml)@refs/heads/main:([a-z_]+)"\)', hook))
+        self.assertEqual(admitted, {("submission.yml", "verify")})
+        self.assertIn('[[ "$event" == workflow_dispatch ]]', hook)
+        self.assertIn('[[ "${GITHUB_REF:-}" == refs/heads/main ]]', hook)
+        refuse = hook.split("refuse() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("pkill -KILL -u", refuse)
+        self.assertNotIn("sudo", hook)
+        self.assertNotIn("exit", refuse)
+        # The slots run the shared label, under the slot hook, in the 16x32 tier's shape.
+        lib = Path("ops/baif-runner/shared/lib.sh").read_text()
+        self.assertIn("PS_LABEL=palomar-baif-shared-16x32-v1", lib)
+        self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=$PS_OPT/job-started.sh", lib)
+        self.assertIn("PS_OPT=/opt/palomar-runner/shared", lib)
+        setup = Path("ops/baif-runner/shared/setup-shared.sh").read_text()
+        self.assertIn("MEMORY_MAX=32G", setup)
+        floor = load_profile("palomar-baif-shared-16x32-v1")["limits"]["minimum_host_memory_bytes"]
+        self.assertGreater(32 * 1024**3, floor)
+        # A render never reaches a slot.
+        catalogue = json.loads(Path("execution-profiles.json").read_text())
+        self.assertEqual(catalogue["render"]["palomar-baif-shared-16x32-v1"], "palomar-namespace-8x16-v1")
+
     def test_only_the_baif_profile_caps_solution_build_threads(self):
         catalogue = json.loads(Path("execution-profiles.json").read_text())
         capped = {
@@ -305,6 +368,7 @@ class VerificationProfileTests(unittest.TestCase):
             "palomar-namespace-32x64-v1": 8,
             "palomar-aws-r7i-16xlarge-v1": 32,
             "palomar-baif-c8a-48xlarge-v1": 32,
+            "palomar-baif-shared-16x32-v1": 2,
         })
         self.assertEqual(load_profile("palomar-baif-c8a-48xlarge-v1")["limits"]["con_ron_jobs"], 32)
 
@@ -345,6 +409,12 @@ class VerificationProfileTests(unittest.TestCase):
             }},
             "render to an unknown profile": {**good, "render": {
                 "palomar-namespace-16x32-v1": "palomar-namespace-4x8-v1",
+            }},
+            "render from the large baif profile": {**good, "render": {
+                "palomar-baif-c8a-48xlarge-v1": "palomar-namespace-8x16-v1",
+            }},
+            "render from the shared baif profile to operator capacity": {**good, "render": {
+                "palomar-baif-shared-16x32-v1": "palomar-baif-c8a-48xlarge-v1",
             }},
             "render from the hosted profile": {**good, "render": {
                 "palomar-standard-v1": "palomar-namespace-8x16-v1",

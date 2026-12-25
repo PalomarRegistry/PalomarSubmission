@@ -122,8 +122,9 @@ jobs:
           persist-credentials: false
       - name: Refuse an unsupported execution profile
         # The pilot runs confidential submissions on Namespace only; the
-        # operator-only profiles' 24-hour jobs would also outlive the tombstone URL.
-        if: inputs.source_url && (inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1' || inputs.execution_profile == 'palomar-baif-c8a-48xlarge-v1')
+        # operator-only profiles' 24-hour jobs would also outlive the tombstone URL,
+        # and the shared BAIF slots must never hold a confidential source.
+        if: inputs.source_url && (inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1' || inputs.execution_profile == 'palomar-baif-c8a-48xlarge-v1' || inputs.execution_profile == 'palomar-baif-shared-16x32-v1')
         run: |
           echo "::error::This run may not use the operator-only $PALOMAR_EXECUTION_PROFILE profile"
           exit 1

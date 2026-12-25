@@ -251,7 +251,8 @@ class ConfidentialSourceWorkflowTests(unittest.TestCase):
                 self.assertEqual(
                     refusal["if"],
                     "inputs.source_url && (inputs.execution_profile == 'palomar-aws-r7i-16xlarge-v1'"
-                    " || inputs.execution_profile == 'palomar-baif-c8a-48xlarge-v1')",
+                    " || inputs.execution_profile == 'palomar-baif-c8a-48xlarge-v1'"
+                    " || inputs.execution_profile == 'palomar-baif-shared-16x32-v1')",
                 )
                 self.assertIn("exit 1", refusal["run"])
                 resolve = next(i for i, step in enumerate(profile) if step.get("id") == "resolve")

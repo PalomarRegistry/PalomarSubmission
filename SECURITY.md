@@ -709,6 +709,31 @@ competes for CPU with that project's runners, so its wall-clock times are
 comparable with other runs only roughly; the report records the effective
 CPUs and memory it saw.
 
+### The shared BAIF slots
+
+`palomar-baif-shared-16x32-v1` runs routine verification on the same host, in
+up to four slots of the default Namespace tier's shape: 16 pinned CPUs, a
+32 GiB ceiling, a fresh disk image per job, and the tier's 19,800 seconds
+inside a 350-minute job. The Submission Server, not a Technical Maintainer,
+chooses it, for a capped share of public submissions; a confidential
+submission never uses it. The resolver still hands out its label only for a
+`workflow_dispatch` in this repository, and the slots' job-started hook admits
+only `submission.yml`'s `verify` job on `main`. A render inheriting the profile
+runs on Namespace, so the slots never run anything else.
+
+The slots change what a sandbox escape reaches, and this is the residual risk
+the trial accepts. On Namespace a job that escapes bubblewrap holds a
+throwaway VM. In a slot it holds an unprivileged user of its own on a long-lived
+host shared with other projects' CI: it can read the world-readable parts of
+the system, see other tenants' process lists (not their environments or
+memory), use the network except instance metadata, private ranges and
+loopback, and tamper with its own job's report, exactly as on Namespace. It
+cannot read another slot's or tenant's home, spool or credentials, which are
+root-only or hidden from its unit, and it cannot signal another user's
+processes. A kernel privilege escalation would reach all of that and every
+tenant on the host; that is the difference from Namespace, and it is why the
+slots exist only as a capped, reversible trial.
+
 Memory ceilings use the minimum of host RAM and visible ancestor cgroup limits;
 CPU evidence uses affinity and ancestor quotas. Workload limits are absolute
 bytes derived from that effective memory, preventing a container from sizing
