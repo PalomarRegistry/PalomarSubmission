@@ -320,7 +320,10 @@ sandboxes:
 - **con-ron** is the mandatory second kernel. Its acceptance or rejection is
   final. When it cannot decide because it ran out of time or memory, or hit
   its own size, fuel or stack limits, it runs once more with a much larger
-  worker stack and time limit. If it still cannot decide, or it declined an
+  worker stack and time limit. If the first attempt was killed for running
+  out of memory, the retry also runs half as many workers (at least one),
+  since memory grows with the workers; after any other non-verdict it keeps
+  the profile's `con_ron_jobs`. If it still cannot decide, or it declined an
   unsupported feature, verification stops
   (`palomar.second_kernel_inconclusive`). That outcome is Palomar's to
   examine: it raises an operator alert, and a maintainer retries by hand. No
@@ -343,13 +346,15 @@ budget, so its retry always has at least as long. The retry may use half of
 the time then left, so it scales with the execution profile: on a 23-hour
 profile it can run for many hours. The retry gives each worker thread a 4 GiB
 stack through `LEAN_STACK_SIZE_KB` (a synthetic deep term that overflowed at
-1 GiB passed at 4 GiB), but never lets the workers' stacks together exceed
-half of the job's memory. Positive and ill-typed negative controls for
+1 GiB passed at 4 GiB), but never lets the retry workers' stacks together
+exceed half of the job's memory. Positive and ill-typed negative controls for
 con-ron, with its default and its retry stack, and for NanoDa whenever it
 runs, must all pass before any submission is built. The report's `kernels` lists only the
 independent kernels that accepted the export; `kernel_attempts` records every
-attempt, including both con-ron attempts with their time limits and the
-retry's stack, and a workflow warning records a con-ron retry or an advisory
+attempt, including both con-ron attempts with their worker counts and time
+limits, the retry's stack, and which resource a capacity failure ran out of
+(memory, time or another). The summary of a retry names its workers, stack
+and time limit, and a workflow warning records a con-ron retry or an advisory
 NanoDa failure. Entries display the recorded successful kernels.
 
 Technical Maintainers can update con-ron independently of the source compiler

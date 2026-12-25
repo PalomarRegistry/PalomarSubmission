@@ -7,6 +7,7 @@ from unittest import mock
 from scripts.kernel_outcomes import checker_outcome, con_ron_outcome, nanoda_outcome
 from scripts.verify_submission import (
     ResourceExhausted,
+    con_ron_retry_description,
     replay_con_ron,
     replay_nanoda,
     second_kernel,
@@ -162,6 +163,54 @@ class SecondKernelTests(unittest.TestCase):
         decided, _, _, _ = self.run_second_kernel(overflow, accepted, memory=14 * 1024 ** 3)
         # Two workers' stacks together get at most half of the job's 14 GiB.
         self.assertEqual(decided["stack_kb"], 14 * 1024 ** 3 // 4 // 1024)
+
+    def test_a_retry_after_running_out_of_memory_halves_the_workers(self):
+        accepted = completed(0, "con-ron: accepted 5 declarations (--verified)")
+        oom = ResourceExhausted("worker resource ceiling reached (result oom-kill)", kind="oom")
+        memory = 4022 * 1024 ** 2 * 16  # the job memory that gave 8 workers 4022 MiB stacks
+        with mock.patch.dict("scripts.verify_submission.VERIFICATION_LIMITS", {"con_ron_jobs": 8}), \
+             mock.patch("scripts.verify_submission._EXECUTION_DEADLINE", None):
+            decided, attempts, _, environments = self.run_second_kernel(oom, accepted, memory=memory)
+        self.assertEqual((attempts[0]["resource"], attempts[0]["jobs"]), ("oom", 8))
+        self.assertEqual(attempts[0]["argv"][1], "--jobs=8")
+        self.assertEqual((decided["jobs"], decided["argv"][1]), (4, "--jobs=4"))
+        # Four workers' stacks fit under half the memory, so each gets the full 4 GiB.
+        self.assertEqual(decided["stack_kb"], 4 * 1024 * 1024)
+        self.assertEqual(environments[1]["LEAN_STACK_SIZE_KB"], str(4 * 1024 * 1024))
+        self.assertEqual(
+            con_ron_retry_description(decided),
+            f"4 workers, a 4096 MiB worker stack and a {decided['budget_seconds']} s limit",
+        )
+
+    def test_the_retry_after_running_out_of_memory_keeps_at_least_one_worker(self):
+        accepted = completed(0, "con-ron: accepted 5 declarations (--verified)")
+        oom = ResourceExhausted("authenticated OOM telemetry", kind="oom")
+        for jobs, expected in ((32, 16), (2, 1), (1, 1)):
+            with self.subTest(jobs=jobs), mock.patch.dict(
+                "scripts.verify_submission.VERIFICATION_LIMITS", {"con_ron_jobs": jobs}
+            ):
+                decided, attempts, _, _ = self.run_second_kernel(oom, accepted, memory=512 * 1024 ** 3)
+                self.assertEqual(attempts[0]["jobs"], jobs)
+                self.assertEqual(decided["argv"][1], f"--jobs={expected}")
+        self.assertIn("1 worker, a ", con_ron_retry_description(decided))
+
+    def test_other_non_verdicts_retry_with_the_profile_workers(self):
+        accepted = completed(0, "con-ron: accepted 5 declarations (--verified)")
+        for first, resource in (
+            (subprocess.TimeoutExpired(["con-ron"], 5), "timeout"),
+            (ResourceExhausted("deadline fired", kind="timeout"), "timeout"),
+            (ResourceExhausted("systemd resources", kind="other"), "other"),
+            (completed(134, "thread 'check-1' has overflowed its stack"), None),
+            (completed(3, "con-ron: error: fuel exhausted: whnfCore [at thm T] (--verified)"), None),
+        ):
+            with self.subTest(first=first), mock.patch.dict(
+                "scripts.verify_submission.VERIFICATION_LIMITS", {"con_ron_jobs": 8}
+            ):
+                decided, attempts, _, _ = self.run_second_kernel(first, accepted)
+                self.assertEqual(attempts[0].get("resource"), resource)
+                self.assertEqual((decided["jobs"], decided["argv"][1]), (8, "--jobs=8"))
+                # 64 GiB shared among 8 workers' stacks: 4 GiB each.
+                self.assertEqual(decided["stack_kb"], 4 * 1024 * 1024)
 
     def test_unsupported_features_and_unrecognised_output_are_not_retried(self):
         for first in (
