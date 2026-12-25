@@ -2455,13 +2455,18 @@ def verify_tagged_revision(
     revision: str,
     accepted_tag_patterns: list[str],
     git_env: dict[str, str],
+    remote: str = "palomar-official",
 ) -> None:
-    """Require a canonical tag matching an accepted pattern to name exactly this commit."""
+    """Require a canonical tag matching an accepted pattern to name exactly this commit.
+
+    ``remote`` is a configured remote of ``git``'s repository, or the canonical
+    URL itself when ``git`` runs outside any repository.
+    """
     patterns = [re.compile(pattern, re.ASCII) for pattern in accepted_tag_patterns]
     targets = remote_tag_targets(
         git,
         env=git_env,
-        remote="palomar-official",
+        remote=remote,
         remote_url=f"https://github.com/{repository}",
     )
     accepted = {

@@ -39,10 +39,12 @@ from scripts.verification_errors import VerificationError  # noqa: E402
 from scripts.verify_submission import (  # noqa: E402
     BWRAP_SOURCE_TAG_RE,
     DIAGNOSTICS_SCHEMA_VERSION,
+    GIT_NO_AUTO_MAINTENANCE,
     MAX_DIAGNOSTICS,
     MAX_SOURCE_BYTES,
     TOOLCHAIN_RE,
     LeanHeader,
+    UntaggedRevision,
     allowed_roots,
     bwrap_source_tag_from_installer,
     canonical_repository,
@@ -80,6 +82,7 @@ from scripts.verify_submission import (  # noqa: E402
     validate_staged_lake_promotions,
     validate_trusted_source_snapshots,
     verify_sandbox_confinement,
+    verify_tagged_revision,
     write_json,
 )
 from scripts.workflow_inputs import run_repository as checked_run_repository  # noqa: E402
@@ -1318,7 +1321,69 @@ class RendererDependencyConflict(VerificationError):
         )
 
 
-def direct_source_packages(packages: list[Any]) -> set[str]:
+def renderer_dependency_lookup_failed(error: VerificationError) -> VerificationError:
+    return VerificationError(
+        "Palomar could not fetch the canonical Challenge library manifest",
+        code="provider.renderer_dependency_lookup_failed", owner="provider",
+        retryable=True, detail=str(error)[:1500],
+        next_action="Do not change the repository. Retry the same commit later.",
+    )
+
+
+def untagged_challenge_roots(packages: list[Any]) -> frozenset[str]:
+    """Name the tag-restricted roots pinned at a commit no accepted tag names.
+
+    Mechanical verification accepts such a root only as a Solution dependency,
+    so the renderer must not treat it as a Challenge library. Only the tag
+    rule's own refusal marks a root untagged: any failure to list the
+    canonical tags fails the render, retryably, rather than dropping a root
+    the Challenge may import.
+    """
+    _roots, aliases = allowed_roots()
+    git_env = os.environ.copy()
+    git_env.update(
+        {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
+    git = [
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never",
+        *GIT_NO_AUTO_MAINTENANCE,
+    ]
+    untagged: set[str] = set()
+    for package in packages:
+        if not isinstance(package, dict):
+            continue
+        try:
+            kind, repository, revision = manifest_package_key(package, contained_paths=True)
+        except VerificationError:
+            continue
+        root = aliases.get(repository) if kind == "git" else None
+        name = lake_package_name(package.get("name"))
+        if root is None or name is None or not root.get("accepted_tag_patterns"):
+            continue
+        canonical = str(root["repository"])
+        try:
+            verify_tagged_revision(
+                git,
+                repository=canonical,
+                revision=revision,
+                accepted_tag_patterns=list(root["accepted_tag_patterns"]),
+                git_env=git_env,
+                remote=f"https://github.com/{canonical}",
+            )
+        except UntaggedRevision:
+            untagged.add(name)
+        except VerificationError as error:
+            raise renderer_dependency_lookup_failed(error) from error
+    return frozenset(untagged)
+
+
+def direct_source_packages(
+    packages: list[Any], *, untagged_roots: frozenset[str] = frozenset()
+) -> set[str]:
     """Name the submitted packages the render workspace requires directly.
 
     These are normally the manifest's non-inherited entries. A manifest copied
@@ -1327,7 +1392,8 @@ def direct_source_packages(packages: list[Any]) -> set[str]:
     lakefile. The renderer replaces that lakefile, so it would then require
     nothing but Verso and lose Mathlib. In that case treat the allowlisted
     Challenge roots present in the manifest as direct, since those are the
-    only packages a Challenge may import from.
+    only packages a Challenge may import from. A root in `untagged_roots`
+    serves only the Solution and is not one of them.
     """
     direct = {
         lake_package_name(package.get("name"))
@@ -1346,19 +1412,25 @@ def direct_source_packages(packages: list[Any]) -> set[str]:
         except VerificationError:
             continue
         name = lake_package_name(package.get("name"))
-        if kind == "git" and aliases.get(repository) is not None and name is not None:
+        if (
+            kind == "git" and aliases.get(repository) is not None
+            and name is not None and name not in untagged_roots
+        ):
             result.add(name)
     return result
 
 
 def challenge_only_manifest(
     source_manifest: dict[str, Any], work: Path,
+    *, untagged_roots: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Retain canonical Challenge libraries and their exact pinned closures.
 
     Mechanical verification permits Challenge imports only from these roots
-    and their closures. Solution-only packages need not enter the renderer.
-    This fallback never substitutes a package required by a trusted root.
+    and their closures. Solution-only packages need not enter the renderer,
+    and neither does a root in `untagged_roots`, which verification accepts
+    only as a Solution dependency. This fallback never substitutes a package
+    required by a trusted root.
     """
     packages = source_manifest["packages"]
     by_name = {lake_package_name(package.get("name")): package for package in packages}
@@ -1369,7 +1441,7 @@ def challenge_only_manifest(
     for package in packages:
         kind, repository, revision = manifest_package_key(package, contained_paths=True)
         root = aliases.get(repository) if kind == "git" else None
-        if root is None:
+        if root is None or lake_package_name(package["name"]) in untagged_roots:
             continue
         selected[lake_package_name(package["name"])] = {**package, "inherited": False}
         # Read the exact canonical root's manifest as data; no submitted Lake
@@ -1380,12 +1452,7 @@ def challenge_only_manifest(
             try:
                 clone_commit(f"https://github.com/{root['repository']}", revision, checkout)
             except VerificationError as error:
-                raise VerificationError(
-                    "Palomar could not fetch the canonical Challenge library manifest",
-                    code="provider.renderer_dependency_lookup_failed", owner="provider",
-                    retryable=True, detail=str(error)[:1500],
-                    next_action="Do not change the repository. Retry the same commit later.",
-                ) from error
+                raise renderer_dependency_lookup_failed(error) from error
             # Use the verifier's normal name/repository/revision parser and
             # its empty-closure behavior when the pinned root has no manifest.
             expected_packages = manifest_packages(checkout)
@@ -1403,6 +1470,11 @@ def challenge_only_manifest(
                     f"renderer source substitutes a pinned Challenge dependency: {name!r}"
                 )
             selected.setdefault(name, actual)
+    # Verification refuses a trusted closure that pins an untagged root.
+    if pulled := sorted(untagged_roots & selected.keys()):
+        raise RendererDependencyConflict(
+            f"a canonical Challenge library pins the untagged root {pulled[0]!r}"
+        )
     # An accepted Challenge with no canonical library can use only the
     # toolchain. Its Solution-only dependency set is entirely unnecessary.
     excluded = tuple(sorted(set(by_name) - set(selected)))
@@ -1416,6 +1488,7 @@ def merge_renderer_manifest(
     *,
     source_project: Path | None = None,
     source_repository: Path | None = None,
+    untagged_roots: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     if source_project is not None and source_repository is not None:
         source_manifest = contained_manifest_paths(source_manifest, source_project, source_repository)
@@ -1456,7 +1529,7 @@ def merge_renderer_manifest(
         if previous is None:
             merged[name] = candidate
 
-    direct_names = direct_source_packages(source_packages)
+    direct_names = direct_source_packages(source_packages, untagged_roots=untagged_roots)
     for package in source_packages:
         add(
             package,
@@ -1501,11 +1574,12 @@ def trusted_lakefile(
     *,
     challenge_module: str,
     challenge_source_root: PurePosixPath,
+    untagged_roots: frozenset[str] = frozenset(),
 ) -> str:
     packages = source_manifest.get("packages")
     if not isinstance(packages, list):
         raise VerificationError("submitted Lake manifest packages must be an array")
-    direct_names = direct_source_packages(packages)
+    direct_names = direct_source_packages(packages, untagged_roots=untagged_roots)
     direct = [
         package
         for package in packages
@@ -1688,6 +1762,10 @@ def prepare_workspace(
     )
     verso_probe = work / "verso-manifest"
     excluded_proof_packages: tuple[str, ...] = ()
+    source_packages = source_manifest.get("packages")
+    untagged_roots = untagged_challenge_roots(
+        source_packages if isinstance(source_packages, list) else []
+    )
     clone_commit(f"https://github.com/{verso_repository(verso_commit)}", verso_commit, verso_probe)
     try:
         verso_toolchain = (verso_probe / "lean-toolchain").read_text(encoding="utf-8").strip()
@@ -1706,14 +1784,18 @@ def prepare_workspace(
             merged_manifest = merge_renderer_manifest(
                 source_manifest, verso_manifest, verso_commit,
                 source_project=source_project, source_repository=source,
+                untagged_roots=untagged_roots,
             )
         except RendererDependencyConflict as conflict:
             try:
-                source_manifest, excluded_proof_packages = challenge_only_manifest(source_manifest, work)
+                source_manifest, excluded_proof_packages = challenge_only_manifest(
+                    source_manifest, work, untagged_roots=untagged_roots
+                )
                 # Any conflict inside the canonical Challenge closure still fails.
                 merged_manifest = merge_renderer_manifest(
                     source_manifest, verso_manifest, verso_commit,
                     source_project=source_project, source_repository=source,
+                    untagged_roots=untagged_roots,
                 )
             except VerificationError as error:
                 raise VerificationError(
@@ -1755,6 +1837,7 @@ def prepare_workspace(
             verso_commit,
             challenge_module=challenge_module,
             challenge_source_root=challenge_source_root,
+            untagged_roots=untagged_roots,
         ).encode("utf-8"),
     )
     write_json(workspace_project / "lake-manifest.json", merged_manifest)

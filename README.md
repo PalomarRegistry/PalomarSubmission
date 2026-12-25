@@ -301,7 +301,9 @@ import Tau Ceti may pin it at any full commit for the Solution: Tau Ceti is then
 an ordinary untrusted dependency, built by the candidate build like any other
 and given no frozen trusted output, and the packages only it pins are untrusted
 too. If the Challenge imports a Tau Ceti module at such a commit, verification
-refuses it with the tag message above. Mathlib and CSLib revisions outside
+refuses it with the tag message above. The Challenge renderer checks the same
+tags and never treats such a Tau Ceti as a Challenge library; if it cannot list
+them, the render fails retryably. Mathlib and CSLib revisions outside
 their canonical history are still refused whatever imports them.
 
 Independent kernel replay is a registry invariant, not a submitter option.
