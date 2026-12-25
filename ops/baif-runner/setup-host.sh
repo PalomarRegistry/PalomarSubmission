@@ -144,6 +144,15 @@ Restart=on-failure
 RestartSec=10
 EOT
 
+# unattended-upgrades runs needrestart, which restarts every service using an upgraded
+# library. Restarting the runner units kills the job in progress, possibly many hours in.
+# Each runner is ephemeral, so the next job loads the new libraries anyway.
+install -d -m 0755 /etc/needrestart/conf.d
+cat > /etc/needrestart/conf.d/palomar-runner.conf <<'EOT'
+# Palomar's BAIF runner (PalomarSubmission ops/baif-runner/setup-host.sh).
+$nrconf{override_rc}{qr(^palomar-runner)} = 0;
+EOT
+
 systemctl daemon-reload
 systemctl enable --now palomar-runner-firewall.service
 echo "set up palomar-runner.service: runner $(cat /opt/palomar-runner/actions-runner/.version), user $U, uid $uid, label $LABEL, memory $MEMORY_MAX"

@@ -68,6 +68,11 @@ The profile's choices, and why:
 - **Time: a 1,440-minute job and an 82,800-second budget**, as on the AWS
   profile, inside the 24-hour lifetime of a job's `GITHUB_TOKEN`. The job unit
   has a 25-hour `RuntimeMaxSec` as a backstop.
+- **Host upgrades**: `unattended-upgrades` runs `needrestart`, which restarts
+  services that use an upgraded library. `setup-host.sh` excludes the
+  `palomar-runner*` units, because a restart kills the job in progress. The
+  user manager the verifier runs under is already excluded by needrestart's
+  defaults.
 - **Disk**: the job works in the runner's home on the root filesystem, which
   has far more than the profile's 20 GiB free-workspace floor.
 
