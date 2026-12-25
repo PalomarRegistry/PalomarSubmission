@@ -5021,6 +5021,225 @@ review:
             )
 
 
+    MATHLIB_REV = "a" * 40
+    BATTERIES_REV = "b" * 40
+    EXTRA_REV = "e" * 40
+
+    def _tauceti_manifest_fixture(self, source: Path, tauceti_revision: str):
+        """A flattened manifest: Mathlib, its Batteries, Tau Ceti and a Tau Ceti-only dependency."""
+
+        def entry(name, repository, revision):
+            return {
+                "name": name,
+                "type": "git",
+                "url": f"https://github.com/{repository}",
+                "rev": revision,
+            }
+
+        mathlib = entry("mathlib", "leanprover-community/mathlib4", self.MATHLIB_REV)
+        batteries = entry("batteries", "leanprover-community/batteries", self.BATTERIES_REV)
+        extra = entry("extra", "example/extra", self.EXTRA_REV)
+        tauceti = entry("TauCeti", "TauCetiProject/TauCeti", tauceti_revision)
+        packages_dir = source / ".lake" / "packages"
+        for name in ("mathlib", "batteries", "extra", "TauCeti"):
+            (packages_dir / name).mkdir(parents=True)
+        (packages_dir / "mathlib" / "lake-manifest.json").write_text(
+            json.dumps({"packages": [batteries]})
+        )
+        (packages_dir / "TauCeti" / "lake-manifest.json").write_text(
+            json.dumps({"packages": [mathlib, batteries, extra]})
+        )
+        (source / "lake-manifest.json").write_text(
+            json.dumps({"packages": [mathlib, batteries, extra, tauceti]})
+        )
+        return verifier.manifest_packages(source)
+
+    def _untagged_tauceti_error(self, revision):
+        with self.assertRaises(verifier.UntaggedRevision) as caught:
+            self.verify_tauceti(revision)
+        return caught.exception
+
+    def _allowlist_with_untagged_tauceti(self, source, packages, revision, **kwargs):
+        refusal = self._untagged_tauceti_error(revision)
+
+        def official(_package_dir, *, repository, **_kwargs):
+            if repository == "TauCetiProject/TauCeti":
+                raise refusal
+
+        with mock.patch(
+            "scripts.verify_submission.verify_official_revision", side_effect=official
+        ):
+            allowlist = package_allowlist(
+                source, packages, checkout=source, base_env={"PATH": "/usr/bin"}, **kwargs
+            )
+        return allowlist, refusal
+
+    def test_untagged_tauceti_is_an_untrusted_dependency_of_the_solution(self):
+        revision = "f" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, revision)
+            untrusted_roots = {}
+            allowlist, refusal = self._allowlist_with_untagged_tauceti(
+                source, packages, revision, untrusted_roots=untrusted_roots
+            )
+            # Mathlib's own closure stays trusted; Tau Ceti and what only it
+            # pins become ordinary dependencies.
+            self.assertEqual(
+                allowlist,
+                {
+                    "mathlib": ("leanprover-community/mathlib4", "high"),
+                    "batteries": ("leanprover-community/mathlib4", "high"),
+                },
+            )
+            self.assertEqual(untrusted_roots, {"TauCeti": refusal})
+
+            (source / ".lake" / "packages" / "mathlib" / "Mathlib").mkdir()
+            (source / ".lake" / "packages" / "mathlib" / "Mathlib" / "Logic.lean").write_text("")
+            (source / ".lake" / "packages" / "TauCeti" / "TauCeti").mkdir()
+            (source / ".lake" / "packages" / "TauCeti" / "TauCeti" / "Flow.lean").write_text("")
+            # A Challenge importing only Mathlib passes provenance.
+            verifier.reject_untrusted_root_imports(
+                source, ["Mathlib.Logic", "Init"], packages, allowlist, untrusted_roots,
+                checkout=source,
+            )
+
+            # Nothing builds the untrusted root as a trusted one, and the
+            # candidate-controlled checks apply to it.
+            with mock.patch("scripts.verify_submission.sandboxed_run") as sandbox:
+                verifier.build_allowlisted_roots(
+                    source,
+                    checkout=source,
+                    packages=packages,
+                    allowlist=allowlist,
+                    base_env={"PATH": "/usr/bin"},
+                    lake=Path("/tools/lake"),
+                    readable_paths=[source],
+                    executable_paths=[],
+                    tools={},
+                )
+            sandbox.assert_not_called()
+            (source / ".lake" / "packages" / "TauCeti" / "TauCeti" / "Flow.olean").write_bytes(b"")
+            with self.assertRaisesRegex(VerificationError, "committed build artifact"):
+                verifier.reject_untrusted_package_artifacts(
+                    source, packages, allowlist, checkout=source
+                )
+
+    def test_challenge_import_from_untagged_tauceti_keeps_the_tag_refusal(self):
+        revision = "f" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, revision)
+            untrusted_roots = {}
+            allowlist, _refusal = self._allowlist_with_untagged_tauceti(
+                source, packages, revision, untrusted_roots=untrusted_roots
+            )
+            module = source / ".lake" / "packages" / "TauCeti" / "TauCeti" / "Flow.lean"
+            module.parent.mkdir()
+            module.write_text("")
+            with self.assertRaises(VerificationError) as caught:
+                verifier.reject_untrusted_root_imports(
+                    source, ["Mathlib", "TauCeti.Flow"], packages, allowlist, untrusted_roots,
+                    checkout=source,
+                )
+            message = str(caught.exception)
+            self.assertIn(
+                f"TauCetiProject/TauCeti revision {revision} is not named by an accepted tag "
+                "in the canonical repository",
+                message,
+            )
+            self.assertIn("The newest accepted tags are v4.38.0 and main-2026-12-21.", message)
+
+    def test_module_a_trusted_package_provides_is_not_attributed_to_untagged_tauceti(self):
+        revision = "f" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, revision)
+            untrusted_roots = {}
+            allowlist, _refusal = self._allowlist_with_untagged_tauceti(
+                source, packages, revision, untrusted_roots=untrusted_roots
+            )
+            for package in ("mathlib", "TauCeti"):
+                module = source / ".lake" / "packages" / package / "Mathlib" / "Logic.lean"
+                module.parent.mkdir()
+                module.write_text("")
+            verifier.reject_untrusted_root_imports(
+                source, ["Mathlib.Logic"], packages, allowlist, untrusted_roots,
+                checkout=source,
+            )
+
+    def test_untagged_tauceti_is_refused_without_a_record_of_untrusted_roots(self):
+        revision = "f" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, revision)
+            with self.assertRaisesRegex(VerificationError, "is not named by an accepted tag"):
+                self._allowlist_with_untagged_tauceti(source, packages, revision)
+
+    def test_another_root_closure_cannot_trust_an_untagged_root(self):
+        revision = "f" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, revision)
+            # Mathlib pinning Tau Ceti would otherwise authenticate it.
+            (source / ".lake" / "packages" / "mathlib" / "lake-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "packages": [
+                            {
+                                "name": "TauCeti",
+                                "type": "git",
+                                "url": "https://github.com/TauCetiProject/TauCeti",
+                                "rev": revision,
+                            }
+                        ]
+                    }
+                )
+            )
+            with self.assertRaisesRegex(VerificationError, "is not named by an accepted tag"):
+                self._allowlist_with_untagged_tauceti(
+                    source, packages, revision, untrusted_roots={}
+                )
+
+    def test_tagged_tauceti_remains_a_trusted_root(self):
+        revision = self.TAUCETI_COMMITS["b"]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, revision)
+            untrusted_roots = {}
+
+            def official(_package_dir, *, repository, **kwargs):
+                if repository == "TauCetiProject/TauCeti":
+                    self.verify_tauceti(kwargs["revision"])
+
+            with mock.patch(
+                "scripts.verify_submission.verify_official_revision", side_effect=official
+            ):
+                allowlist = package_allowlist(
+                    source, packages, checkout=source, base_env={"PATH": "/usr/bin"},
+                    untrusted_roots=untrusted_roots,
+                )
+            self.assertEqual(untrusted_roots, {})
+            self.assertEqual(allowlist["TauCeti"], ("TauCetiProject/TauCeti", "qualified"))
+            self.assertEqual(allowlist["extra"], ("TauCetiProject/TauCeti", "qualified"))
+            self.assertEqual(allowlist["mathlib"], ("leanprover-community/mathlib4", "high"))
+
+    def test_mathlib_outside_official_history_is_still_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packages = self._tauceti_manifest_fixture(source, self.TAUCETI_COMMITS["b"])
+            with (
+                mock.patch(
+                    "scripts.verify_submission.verify_official_revision",
+                    side_effect=VerificationError("not an ancestor of canonical"),
+                ),
+                self.assertRaisesRegex(VerificationError, "not an ancestor"),
+            ):
+                package_allowlist(
+                    source, packages, checkout=source, base_env={"PATH": "/usr/bin"},
+                    untrusted_roots={},
+                )
+
 class RevisionReleaseTagTests(unittest.TestCase):
     """Lake needs the tag naming a pinned revision to fetch a GitHub release."""
 

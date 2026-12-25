@@ -296,6 +296,14 @@ are unaffected. Pin the full commit a tag names, with a supported toolchain,
 and preserve that commit's complete dependency closure. The refusal names the
 newest accepted tags.
 
+The tag rule binds only the Challenge. A submission whose Challenge does not
+import Tau Ceti may pin it at any full commit for the Solution: Tau Ceti is then
+an ordinary untrusted dependency, built by the candidate build like any other
+and given no frozen trusted output, and the packages only it pins are untrusted
+too. If the Challenge imports a Tau Ceti module at such a commit, verification
+refuses it with the tag message above. Mathlib and CSLib revisions outside
+their canonical history are still refused whatever imports them.
+
 Independent kernel replay is a registry invariant, not a submitter option.
 The optional `enable_nanoda` field in a submitted `comparator.json` is retained
 for upstream compatibility but is deliberately non-authoritative: missing,
